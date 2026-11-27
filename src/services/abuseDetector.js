@@ -233,7 +233,7 @@ const abuseDetector = {
     return null;
   },
 
-  // ── Prüfen ob dauerhaft gebannt (chat_id ODER IP ODER widget_visitors) ───
+  // ── Prüfen ob dauerhaft gebannt (chat_id ODER IP) ──────────────────────
   async _isHardBanned(chatId, ip) {
     try {
       const { data: byChat } = await supabase.from('blacklist').select('id').eq('chat_id', chatId).maybeSingle();
@@ -241,8 +241,6 @@ const abuseDetector = {
       if (ip) {
         const { data: byIp } = await supabase.from('blacklist').select('id').eq('visitor_ip', ip).maybeSingle();
         if (byIp) return true;
-        const { data: byIdent } = await supabase.from('blacklist').select('id').eq('identifier', ip).maybeSingle();
-        if (byIdent) return true;
       }
     } catch (_) {}
     return false;

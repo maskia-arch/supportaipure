@@ -10,6 +10,7 @@ const botSecurityService = require('../services/botSecurityService');
 const {
   checkSlidingWindow,
   redactSensitiveHistoryContent,
+  isStrictUuid,
 } = require('../utils/security');
 
 router.use((req, res, next) => {
@@ -503,9 +504,10 @@ async function _ensureChatRecord(chatId, ip, isNew, visitorId) {
       .select('id, visitor_id')
       .eq('id', chatId)
       .maybeSingle();
+    const safeVid = isStrictUuid(visitorId) ? visitorId : null;
     if (existing) {
-      if (visitorId && !existing.visitor_id) {
-        await supabase.from('chats').update({ visitor_id: visitorId }).eq('id', chatId).catch(() => {});
+      if (safeVid && !existing.visitor_id) {
+        await supabase.from('chats').update({ visitor_id: safeVid }).eq('id', chatId).catch(() => {});
       }
       return;
     }
@@ -515,7 +517,7 @@ async function _ensureChatRecord(chatId, ip, isNew, visitorId) {
       platform:    'web_widget',
       status:      'ki',
       visitor_ip:  ip || null,
-      visitor_id:  visitorId || null,
+      visitor_id:  safeVid,
       created_at:  new Date(),
       updated_at:  new Date()
     }]);

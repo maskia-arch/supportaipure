@@ -16,6 +16,7 @@ const customerService = require('./customerService');
 const {
   extractTrustedClientIp,
   checkSessionInitRateLimit,
+  isStrictUuid,
 } = require('../utils/security');
 
 const VALID_WEB_CHAT_ID = /^web_[a-zA-Z0-9_-]{8,64}$/;
@@ -70,7 +71,7 @@ const visitorService = {
         }
       }
 
-      if (!existing && visitorId && visitorId.length >= 10) {
+      if (!existing && visitorId && isStrictUuid(visitorId)) {
         const { data: chatByVid } = await supabase
           .from('chats')
           .select('*')
@@ -250,9 +251,7 @@ const visitorService = {
 
   
   async isBanned(ip, chatId) {
-    const ipHash = ip ? this._hashIp(ip) : null;
     try {
-      // blacklist nutzt visitor_ip, identifier, ip_hash + chat_id
       if (ip) {
         const { data: ipBan } = await supabase
           .from('blacklist')
@@ -260,31 +259,6 @@ const visitorService = {
           .eq('visitor_ip', ip)
           .maybeSingle();
         if (ipBan) return { banned: true, reason: ipBan.reason || 'IP gebannt', by: 'ip' };
-
-        const { data: identBan } = await supabase
-          .from('blacklist')
-          .select('id, reason')
-          .eq('identifier', ip)
-          .maybeSingle();
-        if (identBan) return { banned: true, reason: identBan.reason || 'IP gebannt', by: 'ip' };
-      }
-
-      if (ipHash) {
-        const { data: hashBan } = await supabase
-          .from('blacklist')
-          .select('id, reason')
-          .eq('ip_hash', ipHash)
-          .maybeSingle();
-        if (hashBan) return { banned: true, reason: hashBan.reason || 'IP gebannt', by: 'ip_hash' };
-
-        const { data: vBan } = await supabase
-          .from('widget_visitors')
-          .select('chat_id, ban_reason')
-          .eq('ip_hash', ipHash)
-          .eq('is_banned', true)
-          .limit(1)
-          .maybeSingle();
-        if (vBan) return { banned: true, reason: vBan.ban_reason || 'Besucher gebannt', by: 'visitor_ip' };
       }
 
       if (chatId) {
@@ -333,17 +307,18 @@ const visitorService = {
     const ipHash = ip ? this._hashIp(ip) : null;
 
     try {
-      const { data: visitor } = await supabase
+      const { data: visitor, error } = await supabase
         .from('widget_visitors')
-        .select('chat_id, ip_hash, visitor_id, is_banned')
+        .select('chat_id, ip_hash, visitor_id')
         .eq('chat_id', cleanCid)
         .maybeSingle();
 
+      if (error) {
+        logger.warn(`[Visitor] verifyChatAccess DB Fehler: ${error.message}`);
+        return { allowed: false, reason: 'DB_ERROR' };
+      }
       if (!visitor) {
         return { allowed: false, reason: 'UNKNOWN_SESSION' };
-      }
-      if (visitor.is_banned) {
-        return { allowed: false, reason: 'BANNED' };
       }
       if (!this._matchesVisitorBinding(visitor, ipHash, visitorId)) {
         return { allowed: false, reason: 'BINDING_MISMATCH' };
@@ -436,19 +411,10 @@ const visitorService = {
 
     await supabase.from('blacklist').insert([{
       visitor_ip: ip,
-      identifier: ip,
-      ip_hash: ipHash,
       reason: reason || 'IP-Bann',
-      ban_scope: 'ip',
-      auto_banned: false
+      banned_by: 'admin'
     }]);
-    
-    await supabase.from('widget_visitors').update({
-      is_banned: true,
-      ban_reason: reason || 'IP-Bann',
-      banned_at: new Date()
-    }).eq('ip_hash', ipHash);
-    
+
     const { data: visitor } = await supabase
       .from('widget_visitors').select('chat_id').eq('ip_hash', ipHash).maybeSingle();
     if (visitor?.chat_id) {
@@ -457,7 +423,7 @@ const visitorService = {
         mute_reason: reason || 'IP-Bann'
       }).eq('id', visitor.chat_id);
     }
-    
+
     return { success: true, ipHash };
   },
   

@@ -76,7 +76,7 @@ async function handleTelegramUpdate(updateBody) {
     // ── /start ──────────────────────────────────────────────────────────────
     if (text === '/start' || text.startsWith('/start@')) {
       const welcome = settings?.welcome_message
-        || 'Willkommen beim PureSim Support! 👋\n\nIch helfe dir bei Fragen rund um eSIMs und unsere Tarife. Frag mich einfach!\n\n📋 Bestellung prüfen: /order DEINE_INVOICE_ID';
+        || 'Willkommen beim PureSim Support! 👋\n\nIch helfe dir bei Fragen rund um eSIMs und unsere Tarife. Frag mich einfach!\n\n📋 Bestellung prüfen: /order <Vollständige 36-stellige Bestell-UUID>';
       await tgSend(welcome);
       return;
     }
@@ -88,39 +88,14 @@ async function handleTelegramUpdate(updateBody) {
         '• Stelle mir Fragen zu unseren eSIM-Tarifen\n' +
         '• Frage nach passenden Ländern oder Datenvolumen\n' +
         '• Frage nach aktuellen Coupons & Aktionen\n\n' +
-        '<b>/order</b> &lt;Bestell-ID&gt; — Bestellstatus prüfen (z. B. <code>/order INV-A1B2C3D4</code>)\n' +
+        '<b>/order</b> &lt;Bestell-UUID&gt; — Bestellstatus prüfen (36-stellige Referenz aus deiner Bestätigungs-E-Mail)\n' +
         '<b>/start</b> — Begrüßung\n\n' +
         'Bei komplexen Anliegen: @autoacts';
       await tgSend(helpText);
       return;
     }
 
-    // ── /order <InvoiceId> ──────────────────────────────────────────────────
-    const ID_PATTERN = '((?:#|INV[-_:\\s]*)?[a-f0-9\\-]+|[0-9]+)';
-    const orderMatch =
-      text.match(new RegExp('^\\/order\\s+' + ID_PATTERN, 'i')) ||
-      text.match(new RegExp('(?:bestellung|invoice|order|rechnung)[:\\s#]+' + ID_PATTERN, 'i'));
-
-    if (orderMatch) {
-      const invoiceId = orderMatch[1];
-      try {
-        const storefrontService = require('../services/storefrontService');
-        const shopUrl = process.env.STOREFRONT_URL || process.env.SHOP_URL || process.env.SELLAUTH_SHOP_URL || 'https://puresim.net';
-        const order = await storefrontService.getInvoice(invoiceId);
-        if (!order) {
-          await tgSend(`Bestellung mit der Kennung "${invoiceId}" nicht gefunden. Bitte prüfe die Bestellnummer (z. B. INV-A1B2C3D4) oder ICCID.`);
-          return;
-        }
-        const response = storefrontService.formatInvoiceForCustomer(order, shopUrl, 'telegram');
-        await tgSend(response, { parse_mode: 'HTML' });
-      } catch (err) {
-        logger.warn(`[Telegram Webhook Order] ${err.message}`);
-        await tgSend('Fehler bei der Abfrage. Bitte überprüfe deine Bestellnummer.');
-      }
-      return;
-    }
-
-    // ── Alle anderen Nachrichten → AI ───────────────────────────────────────
+    // ── Alle übrigen Nachrichten (inkl. /order, /oder5, Freitext) über gehärteten messageProcessor ──
     telegramService.sendTypingAction(chatId, { token: SUPPORT_TOKEN }).catch(() => {});
 
     const messageProcessor = require('../services/messageProcessor');

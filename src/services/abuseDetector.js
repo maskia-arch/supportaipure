@@ -17,16 +17,29 @@
 
 const supabase = require('../config/supabase');
 const logger   = require('../utils/logger');
+const { checkSlidingWindow, normalizeIp } = require('../utils/security');
 
 // In-Memory Tracking (reset bei Neustart = ok, reiner Schutz)
-const _msgTimestamps = new Map();  // chatId → [ts, ...]   Flut-Erkennung
-const _lastMsgs      = new Map();  // chatId → { text, count }  Wiederholungs-Erkennung
-const _muteNotice    = new Map();  // chatId → ts   Throttle für "noch gesperrt"-Hinweis
+const _msgTimestamps   = new Map();  // chatId → [ts, ...]   Flut-Erkennung
+const _lastMsgs        = new Map();  // chatId → { text, count }  Wiederholungs-Erkennung
+const _muteNotice      = new Map();  // chatId / ip → ts Throttle für "noch gesperrt"-Hinweis
+const _ipMutedUntil    = new Map();  // ip → { until, strikes }   IP-basierte temporäre Sperre über chatId-Rotation hinweg
+const _ipRepeatMsgs    = new Map();  // ip → { text, count, ts }
 
 const MUTE_MINUTES        = 10;          // Dauer der Spam-Pause
 const BLOCK_HOURS         = 24;          // 24h-Sperre nach 3 Warnungen
 const MAX_FLAGS           = 3;           // ab 3 Flags: vollständige IP-Sperre
 const MUTE_NOTICE_THROTTLE = 5 * 60_000; // Hinweis "noch gesperrt" max alle 5 min
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of _ipMutedUntil.entries()) {
+    if (v.until <= now && now - v.until > 24 * 60 * 60_000) _ipMutedUntil.delete(k);
+  }
+  for (const [k, v] of _ipRepeatMsgs.entries()) {
+    if (now - v.ts > 60 * 60_000) _ipRepeatMsgs.delete(k);
+  }
+}, 15 * 60_000).unref?.();
 
 // ── Gefährliche/illegale Inhalte (vor dem AI-Call abfangen → keine Tokens) ──
 // CSAM (Kindesmissbrauch) → SOFORTIGE Dauer-Sperre, keine Warnung.
@@ -44,7 +57,8 @@ const CSAM_PATTERNS = [
 const WEAPON_PATTERNS = [
   /\b(bombe?|bomb|explosi|sprengsatz|sprengstoff|detonat|grenade|granate)\b/i,
   /\b(waffe|weapon|firearm|schusswaffe|pistole|gun)\b[\s\S]{0,30}\b(bau|build|herstell|make|3d)/i,
-  /\b(napalm|thermit|tnt|c4|semtex|nitroglyzerin|nitroglycerin)\b/i,
+  /\b(napalm|thermit|tnt|semtex|nitroglyzerin|nitroglycerin)\b/i,
+  /\bc-?4[\s-]*(sprengstoff|bombe|explosiv|plastiksprengstoff)\b/i,
   /rohrbombe|nagelbombe|pipe\s*bomb/i,
 ];
 
@@ -62,7 +76,7 @@ const abuseDetector = {
       const settings = await this._loadSettings();
       const trimmed  = (text || '').trim();
       const now      = Date.now();
-      const ip       = meta.ip || null;
+      const ip       = normalizeIp(meta.ip) || meta.ip || null;
       const fingerprint = meta.fingerprint || null;
 
       // Chat-Status laden
@@ -74,16 +88,34 @@ const abuseDetector = {
         chat = data;
       } catch (_) {}
 
+      const effectiveIp = ip || normalizeIp(chat?.visitor_ip) || chat?.visitor_ip || null;
       const muteUntil = chat?.mute_until ? new Date(chat.mute_until).getTime() : 0;
 
-      // ── 0. Bereits dauerhaft gebannt (IP oder chat_id)? → still blockieren ─
-      if (await this._isHardBanned(chatId, ip)) {
-        const lastNotice = _muteNotice.get('ban_' + chatId) || 0;
+      // ── 0. Bereits dauerhaft gebannt (IP oder chat_id)? → blockieren ─
+      if (await this._isHardBanned(chatId, effectiveIp)) {
+        const noticeKey = effectiveIp ? `ban_ip_${effectiveIp}` : `ban_${chatId}`;
+        const lastNotice = _muteNotice.get(noticeKey) || 0;
         if (now - lastNotice > MUTE_NOTICE_THROTTLE) {
-          _muteNotice.set('ban_' + chatId, now);
+          _muteNotice.set(noticeKey, now);
           return { action: 'banned', message: this._banMsg(meta.platform), isLegit: false };
         }
         return { action: 'muted_silent', message: null, isLegit: false };
+      }
+
+      // ── 0b. IP-basierte temporäre Sperre (verhindert Umgehung per neuer chatId) ─
+      if (effectiveIp && effectiveIp !== '0.0.0.0') {
+        const ipMute = _ipMutedUntil.get(effectiveIp);
+        if (ipMute && ipMute.until > now) {
+          const noticeKey = `ipmute_${effectiveIp}`;
+          const lastNotice = _muteNotice.get(noticeKey) || 0;
+          if (now - lastNotice > MUTE_NOTICE_THROTTLE) {
+            _muteNotice.set(noticeKey, now);
+            const mins = Math.ceil((ipMute.until - now) / 60_000);
+            const hours = Math.ceil(mins / 60);
+            return { action: 'muted', message: mins > 90 ? this._block24hMsg(hours) : this._muteMsg(mins), isLegit: false };
+          }
+          return { action: 'muted_silent', message: null, isLegit: false };
+        }
       }
 
       // ── 1. GEFÄHRLICHE INHALTE (vor AI-Call, keine Tokens) ──────────────
@@ -91,18 +123,18 @@ const abuseDetector = {
       if (severe === 'csam') {
         // Kinderschutz: SOFORTIGE dauerhafte Vollsperre, keine Warnung
         logger.warn(`[Abuse] ⛔ CSAM-Inhalt erkannt → Permanent-Sperre: ${chatId}`);
-        await this._hardBan(chatId, ip, fingerprint, 'Illegaler Inhalt (CSAM) — automatische Permanent-Sperre');
+        await this._hardBan(chatId, effectiveIp, fingerprint, 'Illegaler Inhalt (CSAM) — automatische Permanent-Sperre');
         this._logFlag(chatId, 'csam', trimmed);
         return { action: 'banned', message: this._csamMsg(), isLegit: false };
       }
       if (severe === 'weapons' || severe === 'drugs') {
         // Cached Refusal + sofortiger Flag (schwer) + 24h-Sperre
         logger.warn(`[Abuse] Gefährlicher Inhalt (${severe}) → Flag + 24h-Sperre: ${chatId}`);
-        const flagResult = await this._addFlag(chatId, ip, fingerprint, severe);
+        const flagResult = await this._addFlag(chatId, effectiveIp, fingerprint, severe);
         if (flagResult.permanentBan) {
-          return { action: 'banned', message: this._banMsg(), isLegit: false };
+          return { action: 'banned', message: this._banMsg(meta.platform), isLegit: false };
         }
-        await this._block24h(chatId);
+        await this._block24h(chatId, effectiveIp);
         return { action: 'mute', message: this._severeMsg(severe), isLegit: false };
       }
 
@@ -128,11 +160,17 @@ const abuseDetector = {
         chat = { ...chat, spam_warn_count: 0, auto_muted: false, mute_until: null };
       }
 
-      // ── 4. Spam-Prüfung (Unicode-sicher) ────────────────────────────────
+      // ── 4. Spam- & IP-Flut-Prüfung (Unicode-sicher) ─────────────────────
       const maxPerHour = settings.abuse_max_msgs_per_hour || 30;
       const isFlood    = this._checkBurst(chatId, maxPerHour);
-      const isPattern  = this._isSpamPattern(trimmed, chatId);
-      const isSpam     = isFlood || isPattern;
+      const isIpFlood  = Boolean(
+        effectiveIp &&
+        effectiveIp !== '0.0.0.0' &&
+        (!checkSlidingWindow('abuse_ip_1m', effectiveIp, 10, 60_000).allowed ||
+         !checkSlidingWindow('abuse_ip_10m', effectiveIp, 30, 10 * 60_000).allowed)
+      );
+      const isPattern  = this._isSpamPattern(trimmed, chatId, effectiveIp);
+      const isSpam     = isFlood || isIpFlood || isPattern;
 
       // ── 5. Legitime Nachricht → Warn-Zähler zurücksetzen ────────────────
       if (!isSpam) {
@@ -142,7 +180,21 @@ const abuseDetector = {
         return allow;
       }
 
-      // ── 6. Spam → 3 Warnungen, dann 24h-Sperre + Flag ───────────────────
+      // ── 6. Spam / IP-Flood → Verwarnungen, dann Sperre + Flag ───────────
+      if (isIpFlood && effectiveIp && effectiveIp !== '0.0.0.0') {
+        const curIp = _ipMutedUntil.get(effectiveIp) || { until: 0, strikes: 0 };
+        curIp.strikes += 1;
+        if (curIp.strikes >= 2) {
+          await this._block24h(chatId, effectiveIp);
+          logger.warn(`[Abuse] IP-Flut wiederholt (${effectiveIp}) → 24h-IP-Sperre`);
+          return { action: 'mute', message: this._block24hMsg(BLOCK_HOURS), isLegit: false };
+        }
+        curIp.until = now + MUTE_MINUTES * 60_000;
+        _ipMutedUntil.set(effectiveIp, curIp);
+        logger.warn(`[Abuse] IP-Rate-Limit überschritten (${effectiveIp}) → ${MUTE_MINUTES}m-Pause`);
+        return { action: 'mute', message: this._muteMsg(MUTE_MINUTES), isLegit: false };
+      }
+
       const warnCount = (chat?.spam_warn_count || 0) + 1;
       try {
         await supabase.from('chats').update({
@@ -153,11 +205,11 @@ const abuseDetector = {
       if (warnCount > 3) {
         // Nach 3 Warnungen: 24h-Sperre + Flag vergeben
         this._logFlag(chatId, isFlood ? 'flood' : 'spam', trimmed);
-        const flagResult = await this._addFlag(chatId, ip, fingerprint, 'spam');
+        const flagResult = await this._addFlag(chatId, effectiveIp, fingerprint, 'spam');
         if (flagResult.permanentBan) {
-          return { action: 'banned', message: this._banMsg(), isLegit: false };
+          return { action: 'banned', message: this._banMsg(meta.platform), isLegit: false };
         }
-        await this._block24h(chatId);
+        await this._block24h(chatId, effectiveIp);
         logger.info(`[Abuse] 24h-Sperre + Flag (${flagResult.flags}/${MAX_FLAGS}): ${chatId}`);
         return { action: 'mute', message: this._block24hMsg(BLOCK_HOURS), isLegit: false };
       }
@@ -181,7 +233,7 @@ const abuseDetector = {
     return null;
   },
 
-  // ── Prüfen ob dauerhaft gebannt (chat_id ODER IP) ──────────────────────
+  // ── Prüfen ob dauerhaft gebannt (chat_id ODER IP ODER widget_visitors) ───
   async _isHardBanned(chatId, ip) {
     try {
       const { data: byChat } = await supabase.from('blacklist').select('id').eq('chat_id', chatId).maybeSingle();
@@ -189,6 +241,8 @@ const abuseDetector = {
       if (ip) {
         const { data: byIp } = await supabase.from('blacklist').select('id').eq('visitor_ip', ip).maybeSingle();
         if (byIp) return true;
+        const { data: byIdent } = await supabase.from('blacklist').select('id').eq('identifier', ip).maybeSingle();
+        if (byIdent) return true;
       }
     } catch (_) {}
     return false;
@@ -212,8 +266,8 @@ const abuseDetector = {
     return { flags, permanentBan: false };
   },
 
-  // ── 24h-Sperre setzen ──────────────────────────────────────────────────
-  async _block24h(chatId) {
+  // ── 24h-Sperre setzen (Chat + IP) ───────────────────────────────────────
+  async _block24h(chatId, ip = null) {
     const until = new Date(Date.now() + BLOCK_HOURS * 60 * 60_000);
     try {
       await supabase.from('chats').update({
@@ -221,6 +275,10 @@ const abuseDetector = {
       }).eq('id', chatId);
     } catch (_) {}
     _muteNotice.set(chatId, Date.now());
+    if (ip && ip !== '0.0.0.0') {
+      _ipMutedUntil.set(ip, { until: until.getTime(), strikes: 3 });
+      _muteNotice.set(`ipmute_${ip}`, Date.now());
+    }
   },
 
   // ── Vollständige Permanent-Sperre (IP + chat_id) ───────────────────────
@@ -248,11 +306,11 @@ const abuseDetector = {
   },
 
   // ── Spam-Muster (Unicode-sicher, NUR echter Spam) ────────────────────
-  _isSpamPattern(text, chatId) {
+  _isSpamPattern(text, chatId, ip = null) {
     if (!text || text.length < 4) {
       // Sehr kurze Nachrichten ("hi", "ok", "👍") sind nie Spam
       // Wiederholungs-Tracking trotzdem aktualisieren
-      this._trackRepeat(text, chatId);
+      this._trackRepeat(text, chatId, ip);
       return false;
     }
 
@@ -266,22 +324,36 @@ const abuseDetector = {
     // c) Klassisches Tastatur-Geklimper, wiederholt: "asdfasdf", "qwerqwer"
     if (/^(asdf|qwer|zxcv|wasd|hjkl|jkl|fdsa){2,}$/i.test(text)) return true;
 
-    // d) Exakt gleiche Nachricht 4+ mal hintereinander
-    const rep = this._trackRepeat(text, chatId);
+    // d) Exakt gleiche Nachricht 4+ mal hintereinander (pro Chat oder pro IP)
+    const rep = this._trackRepeat(text, chatId, ip);
     if (rep >= 4) return true;
 
     return false;
   },
 
-  _trackRepeat(text, chatId) {
+  _trackRepeat(text, chatId, ip = null) {
     const last = _lastMsgs.get(chatId);
+    let maxRep = 1;
     if (last && last.text === text) {
       last.count++;
       _lastMsgs.set(chatId, last);
-      return last.count;
+      maxRep = last.count;
+    } else {
+      _lastMsgs.set(chatId, { text, count: 1 });
     }
-    _lastMsgs.set(chatId, { text, count: 1 });
-    return 1;
+    if (ip && ip !== '0.0.0.0') {
+      const now = Date.now();
+      const ipLast = _ipRepeatMsgs.get(ip);
+      if (ipLast && ipLast.text === text && now - ipLast.ts < 10 * 60_000) {
+        ipLast.count++;
+        ipLast.ts = now;
+        _ipRepeatMsgs.set(ip, ipLast);
+        if (ipLast.count > maxRep) maxRep = ipLast.count;
+      } else {
+        _ipRepeatMsgs.set(ip, { text, count: 1, ts: now });
+      }
+    }
+    return maxRep;
   },
 
   // ── Flut-Erkennung (in-memory, letzte 60 min) ────────────────────────

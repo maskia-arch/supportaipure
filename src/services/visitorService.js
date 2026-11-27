@@ -13,23 +13,32 @@ const crypto = require('crypto');
 const supabase = require('../config/supabase');
 const logger = require('../utils/logger');
 const customerService = require('./customerService');
+const {
+  extractTrustedClientIp,
+  checkSessionInitRateLimit,
+} = require('../utils/security');
+
+const VALID_WEB_CHAT_ID = /^web_[a-zA-Z0-9_-]{8,64}$/;
+const CSPRNG_CHAT_ID = /^web_[0-9a-f]{24}$/;
 
 const visitorService = {
-  
+
   async getOrCreateVisitor(ip, userAgent, fingerprint, visitorId, passedChatId) {
     const ipHash = this._hashIp(ip);
 
     try {
       let existing = null;
 
-      // ── 0. Eindeutige Bindung per übergebener chatId ─────────────────────────────
-      if (passedChatId && typeof passedChatId === 'string' && passedChatId.length >= 5) {
+      // ── 0. Eindeutige Bindung per übergebener chatId (nur wenn gültig in DB & Zugriff autorisiert) ──
+      if (passedChatId && typeof passedChatId === 'string' && VALID_WEB_CHAT_ID.test(passedChatId)) {
         const { data: byCid } = await supabase
           .from('widget_visitors')
           .select('*')
           .eq('chat_id', passedChatId)
           .maybeSingle();
-        if (byCid) existing = byCid;
+        if (byCid && this._matchesVisitorBinding(byCid, ipHash, visitorId)) {
+          existing = byCid;
+        }
       }
 
       // ── 1. Visitor-ID (UUID aus Cookie / localStorage) — stärkster und eindeutigster Identifier
@@ -153,16 +162,19 @@ const visitorService = {
         };
       }
 
-      // ── 5. Nächste sequenzielle Besucher-Nummer vergeben
+      // ── 5. Rate-Limit für neue Sessions pro IP ────────────────────────────────
+      const initRl = checkSessionInitRateLimit(ip);
+      if (!initRl.allowed) {
+        logger.warn(`[Visitor] Session-Init Rate-Limit überschritten für IP ${ip}`);
+        return { chatId: null, visitor: null, isNew: false, visitorNumber: null, rateLimited: true };
+      }
+
+      // ── 6. Nächste sequenzielle Besucher-Nummer vergeben ────────────────────
       const visitorNumber = await this._nextVisitorNumber();
 
-      // ── 6. Neuen Besucher anlegen
-      const idBase = visitorId
-        ? visitorId.replace(/-/g, '').substring(0, 10)
-        : ipHash.substring(0, 10);
-      const chatId = (passedChatId && typeof passedChatId === 'string' && passedChatId.length >= 5)
-        ? passedChatId
-        : ('web_' + idBase + '_' + Date.now().toString(36).slice(-4));
+      // ── 7. Neuen Besucher mit kryptographisch zufälliger chatId anlegen ──────
+      // Niemals client-seitig erfundene chatIds akzeptieren!
+      const chatId = 'web_' + crypto.randomBytes(12).toString('hex');
 
       const { data: created, error: insErr } = await supabase.from('widget_visitors').insert([{
         chat_id:        chatId,
@@ -238,14 +250,42 @@ const visitorService = {
 
   
   async isBanned(ip, chatId) {
+    const ipHash = ip ? this._hashIp(ip) : null;
     try {
-      // blacklist nutzt visitor_ip + chat_id (echtes Schema)
-      const { data: ipBan } = await supabase
-        .from('blacklist')
-        .select('id, reason')
-        .eq('visitor_ip', ip)
-        .maybeSingle();
-      if (ipBan) return { banned: true, reason: ipBan.reason || 'IP gebannt', by: 'ip' };
+      // blacklist nutzt visitor_ip, identifier, ip_hash + chat_id
+      if (ip) {
+        const { data: ipBan } = await supabase
+          .from('blacklist')
+          .select('id, reason')
+          .eq('visitor_ip', ip)
+          .maybeSingle();
+        if (ipBan) return { banned: true, reason: ipBan.reason || 'IP gebannt', by: 'ip' };
+
+        const { data: identBan } = await supabase
+          .from('blacklist')
+          .select('id, reason')
+          .eq('identifier', ip)
+          .maybeSingle();
+        if (identBan) return { banned: true, reason: identBan.reason || 'IP gebannt', by: 'ip' };
+      }
+
+      if (ipHash) {
+        const { data: hashBan } = await supabase
+          .from('blacklist')
+          .select('id, reason')
+          .eq('ip_hash', ipHash)
+          .maybeSingle();
+        if (hashBan) return { banned: true, reason: hashBan.reason || 'IP gebannt', by: 'ip_hash' };
+
+        const { data: vBan } = await supabase
+          .from('widget_visitors')
+          .select('chat_id, ban_reason')
+          .eq('ip_hash', ipHash)
+          .eq('is_banned', true)
+          .limit(1)
+          .maybeSingle();
+        if (vBan) return { banned: true, reason: vBan.ban_reason || 'Besucher gebannt', by: 'visitor_ip' };
+      }
 
       if (chatId) {
         const { data: idBan } = await supabase
@@ -260,6 +300,58 @@ const visitorService = {
     } catch (err) {
       // Bei Fehler nie blockieren – Besucher durchlassen
       return { banned: false };
+    }
+  },
+
+  _matchesVisitorBinding(visitorRow, ipHash, visitorId) {
+    if (!visitorRow) return false;
+    const cid = visitorRow.chat_id || '';
+    const vVid = visitorRow.visitor_id || null;
+    const reqVid = (visitorId && typeof visitorId === 'string') ? visitorId.trim() : null;
+
+    // Neue 96-Bit CSPRNG chatIds sind unratbar; falls visitorId gebunden ist und im Header mitkommt, muss sie passen
+    if (CSPRNG_CHAT_ID.test(cid)) {
+      if (vVid && reqVid && vVid !== reqVid) return false;
+      return true;
+    }
+
+    // Ältere deterministische chatIds zusätzlich an IP-Hash oder visitor_id binden
+    if (vVid && reqVid && vVid === reqVid) return true;
+    if (visitorRow.ip_hash && ipHash && visitorRow.ip_hash === ipHash) return true;
+    return false;
+  },
+
+  /**
+   * Verifiziert dass eine chatId regulär über /init oder /beacon angelegt wurde
+   * (verhindert frei erfundene/geratene chatIds wie web_0000000000_zzzz).
+   */
+  async verifyChatAccess(chatId, ip, visitorId) {
+    if (!chatId || typeof chatId !== 'string' || !VALID_WEB_CHAT_ID.test(chatId.trim())) {
+      return { allowed: false, reason: 'INVALID_CHAT_ID' };
+    }
+    const cleanCid = chatId.trim();
+    const ipHash = ip ? this._hashIp(ip) : null;
+
+    try {
+      const { data: visitor } = await supabase
+        .from('widget_visitors')
+        .select('chat_id, ip_hash, visitor_id, is_banned')
+        .eq('chat_id', cleanCid)
+        .maybeSingle();
+
+      if (!visitor) {
+        return { allowed: false, reason: 'UNKNOWN_SESSION' };
+      }
+      if (visitor.is_banned) {
+        return { allowed: false, reason: 'BANNED' };
+      }
+      if (!this._matchesVisitorBinding(visitor, ipHash, visitorId)) {
+        return { allowed: false, reason: 'BINDING_MISMATCH' };
+      }
+      return { allowed: true, visitor };
+    } catch (err) {
+      logger.warn(`[Visitor] verifyChatAccess Fehler: ${err.message}`);
+      return { allowed: false, reason: 'VERIFY_ERROR' };
     }
   },
   
@@ -341,8 +433,9 @@ const visitorService = {
   
   async banIp(ip, reason) {
     const ipHash = this._hashIp(ip);
-    
+
     await supabase.from('blacklist').insert([{
+      visitor_ip: ip,
       identifier: ip,
       ip_hash: ipHash,
       reason: reason || 'IP-Bann',
@@ -418,15 +511,9 @@ const visitorService = {
   _hashIp(ip) {
     return crypto.createHash('sha256').update(ip + 'vs25_salt').digest('hex').substring(0, 32);
   },
-  
+
   _getClientIp(req) {
-    return (
-      req.headers['cf-connecting-ip'] ||
-      req.headers['x-real-ip'] ||
-      req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
-      req.socket?.remoteAddress ||
-      '0.0.0.0'
-    );
+    return extractTrustedClientIp(req);
   }
 };
 

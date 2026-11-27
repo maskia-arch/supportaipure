@@ -77,6 +77,27 @@ const server = app.listen(port, () => {
       const botSecurityService = require('./services/botSecurityService');
       botSecurityService.init().catch(e => logger.warn('[BotSecurity] Init Fehler: ' + e.message));
     } catch(e) { logger.warn(e.message); }
+
+    // Sicherheits- & Anti-Halluzinations-Baseline beim Start sicherstellen
+    try {
+      const supabase = require('./config/supabase');
+      const storefrontService = require('./services/storefrontService');
+      storefrontService.repairKnowledgeBaseFormatting().catch(e => logger.warn('[KB Repair] Boot-Fehler: ' + e.message));
+      (async () => {
+        try {
+          const { data: curSet } = await supabase.from('settings').select('ai_temperature, widget_powered_by').eq('id', 1).maybeSingle();
+          const patch = {};
+          const parsedTemp = parseFloat(curSet?.ai_temperature);
+          if (!Number.isFinite(parsedTemp) || parsedTemp > 0.15) patch.ai_temperature = 0.1;
+          if (curSet?.widget_powered_by && /ValueShop/i.test(curSet.widget_powered_by)) patch.widget_powered_by = 'Powered by PureSim AI';
+          if (Object.keys(patch).length > 0) {
+            patch.updated_at = new Date();
+            await supabase.from('settings').update(patch).eq('id', 1);
+            logger.info('[Security] Baseline-Settings aktualisiert: ' + JSON.stringify(patch));
+          }
+        } catch (se) { logger.warn('[Security] Baseline-Settings Fehler: ' + se.message); }
+      })();
+    } catch(e) { logger.warn(e.message); }
   }, 5000);
 });
 

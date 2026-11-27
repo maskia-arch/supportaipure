@@ -8,23 +8,28 @@
 
 const storefrontDb = require('../config/storefrontDb');
 const logger       = require('../utils/logger');
+const { isStrictUuid } = require('../utils/security');
+
+const STRICT_EMAIL_REGEX = /^[^\s@%_\\'";]+@[^\s@%_\\'";]+\.[^\s@%_\\'";]{2,}$/;
 
 const customerService = {
 
   /**
    * Sucht nach einem Kunden in der Storefront-DB basierend auf:
-   *   - email
-   *   - userId
-   *   - checkoutRef (Bestellnummer / UUID)
-   *   - iccid
+   *   - email (exakt, validiert, keine Wildcards)
+   *   - userId (strikte UUID)
+   *   - checkoutRef (strikte UUID)
+   * Sicherheitsregel: KEINE ICCID-Suche (ICCIDs sind sequenziell).
    */
-  async lookupCustomerInfo({ email, userId, checkoutRef, iccid }) {
-    const cleanEmail = (email || '').trim().toLowerCase();
-    const cleanUserId = (userId || '').trim();
-    const cleanRef = (checkoutRef || '').trim();
-    const cleanIccid = (iccid || '').trim();
+  async lookupCustomerInfo({ email, userId, checkoutRef }) {
+    const rawEmail = (email || '').trim().toLowerCase();
+    const cleanEmail = STRICT_EMAIL_REGEX.test(rawEmail) ? rawEmail : '';
+    const rawUserId = (userId || '').trim();
+    const cleanUserId = isStrictUuid(rawUserId) ? rawUserId : '';
+    const rawRef = (checkoutRef || '').trim();
+    const cleanRef = isStrictUuid(rawRef) ? rawRef : '';
 
-    if (!cleanEmail && !cleanUserId && !cleanRef && !cleanIccid) {
+    if (!cleanEmail && !cleanUserId && !cleanRef) {
       return { found: false };
     }
 
@@ -33,15 +38,14 @@ const customerService = {
       let matchedUserId = cleanUserId;
       let matchedName = null;
 
-      // ── 1. Suche in `orders` falls E-Mail/User-ID noch fehlt, aber Ref/ICCID da ist ─────
-      if ((!matchedEmail || !matchedUserId) && (cleanRef || cleanIccid)) {
-        let orderQuery = storefrontDb.from('orders').select('user_id, email, customer_email');
-        if (cleanRef) {
-          orderQuery = orderQuery.eq('id', cleanRef);
-        } else if (cleanIccid) {
-          orderQuery = orderQuery.or(`iccid.eq.${cleanIccid},top_up_iccid.eq.${cleanIccid}`);
-        }
-        const { data: oRow } = await orderQuery.limit(1).maybeSingle();
+      // ── 1. Suche in `orders` per exakter UUID (checkout_ref oder order.id) ─────
+      if ((!matchedEmail || !matchedUserId) && cleanRef) {
+        const { data: oRow } = await storefrontDb
+          .from('orders')
+          .select('user_id, email, customer_email')
+          .or(`checkout_ref.eq.${cleanRef},id.eq.${cleanRef}`)
+          .limit(1)
+          .maybeSingle();
         if (oRow) {
           if (!matchedEmail) matchedEmail = (oRow.email || oRow.customer_email || '').toLowerCase().trim();
           if (!matchedUserId) matchedUserId = oRow.user_id || null;
@@ -49,6 +53,9 @@ const customerService = {
       }
 
       // ── 2. Benutzer-Profil aus `users` laden ──────────────────────────────────────────
+      if (matchedEmail && !STRICT_EMAIL_REGEX.test(matchedEmail)) matchedEmail = '';
+      if (matchedUserId && !isStrictUuid(matchedUserId)) matchedUserId = '';
+
       if (matchedEmail || matchedUserId) {
         let userQuery = storefrontDb.from('users').select('id, email, full_name, name');
         if (matchedUserId) {
@@ -58,8 +65,9 @@ const customerService = {
         }
         const { data: uRow } = await userQuery.limit(1).maybeSingle();
         if (uRow) {
-          matchedUserId = uRow.id || matchedUserId;
-          matchedEmail = (uRow.email || matchedEmail).toLowerCase().trim();
+          matchedUserId = isStrictUuid(uRow.id) ? uRow.id : matchedUserId;
+          const uEmail = (uRow.email || '').toLowerCase().trim();
+          if (STRICT_EMAIL_REGEX.test(uEmail)) matchedEmail = uEmail;
           matchedName = uRow.full_name || uRow.name || null;
         }
       }
@@ -71,11 +79,11 @@ const customerService = {
       // ── 3. Alle Bestellungen des Kunden abrufen ──────────────────────────────────────
       let ordersQuery = storefrontDb.from('orders').select('id, status, amount_eur, tariff_id, created_at');
       if (matchedUserId && matchedEmail) {
-        ordersQuery = ordersQuery.or(`user_id.eq.${matchedUserId},email.eq.${matchedEmail}`);
+        ordersQuery = ordersQuery.or(`user_id.eq.${matchedUserId},customer_email.eq.${matchedEmail}`);
       } else if (matchedUserId) {
         ordersQuery = ordersQuery.eq('user_id', matchedUserId);
       } else {
-        ordersQuery = ordersQuery.eq('email', matchedEmail);
+        ordersQuery = ordersQuery.eq('customer_email', matchedEmail);
       }
 
       const { data: ordersData } = await ordersQuery.order('created_at', { ascending: false });

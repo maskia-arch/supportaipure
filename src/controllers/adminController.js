@@ -12,6 +12,12 @@ function getAbuseDetector() {
   catch(e) { return null; }
 }
 const jwt = require('jsonwebtoken');
+const { getJwtSecret } = require('../config/jwtSecret');
+const {
+  extractTrustedClientIp,
+  checkAdminLoginRateLimit,
+  safeTimingEqual,
+} = require('../utils/security');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Env-Helfer: Env-Vars haben immer Vorrang vor DB-Werten
@@ -71,9 +77,22 @@ const adminController = {
 
   async login(req, res, next) {
     try {
-      const { username, password } = req.body;
-      if (username === process.env.ADMIN_USERNAME && password === process.env.ADMIN_PASSWORD) {
-        const token = jwt.sign({ role: 'admin' }, process.env.JWT_SECRET || 'ai-assistant-secret-change-me', { expiresIn: '24h' });
+      const ip = extractTrustedClientIp(req);
+      const loginRl = checkAdminLoginRateLimit(ip);
+      if (!loginRl.allowed) {
+        return res.status(429).json({ error: 'Zu viele Anmeldeversuche. Bitte später erneut versuchen.' });
+      }
+
+      const { username, password } = req.body || {};
+      const expectedUser = typeof process.env.ADMIN_USERNAME === 'string' ? process.env.ADMIN_USERNAME : '';
+      const expectedPass = typeof process.env.ADMIN_PASSWORD === 'string' ? process.env.ADMIN_PASSWORD : '';
+      if (!expectedUser || !expectedPass) {
+        return res.status(503).json({ error: 'Admin-Zugang nicht konfiguriert' });
+      }
+
+      if (safeTimingEqual(String(username || ''), expectedUser) &&
+          safeTimingEqual(String(password || ''), expectedPass)) {
+        const token = jwt.sign({ role: 'admin' }, getJwtSecret(), { expiresIn: '24h' });
         return res.json({ success: true, token });
       }
       res.status(401).json({ error: 'Falsche Zugangsdaten' });
@@ -281,7 +300,7 @@ const adminController = {
       const { invoiceId } = req.params;
       if (!invoiceId) return res.status(400).json({ error: 'Bestellnummer fehlt' });
       
-      const order = await storefrontService.getInvoice(invoiceId);
+      const order = await storefrontService.getInvoice(invoiceId, { adminMode: true });
       if (!order) {
         return res.status(404).json({ error: 'Bestellung nicht gefunden' });
       }
@@ -600,18 +619,22 @@ const adminController = {
   async renewPushSubscription(req, res) {
     try {
       const { oldEndpoint, subscription } = req.body || {};
-      if (!subscription?.endpoint) return res.status(400).json({ error: 'Ungültige Subscription' });
-
-      // Wenn ein alter Endpoint mitgegeben wurde: nur erneuern, wenn er existiert.
-      if (oldEndpoint) {
-        try {
-          const { data: existing } = await supabase.from('admin_subscriptions')
-            .select('id').eq('endpoint', oldEndpoint).maybeSingle();
-          if (existing) {
-            await supabase.from('admin_subscriptions').delete().eq('endpoint', oldEndpoint);
-          }
-        } catch (_) {}
+      if (!oldEndpoint || typeof oldEndpoint !== 'string' || !subscription?.endpoint) {
+        return res.status(403).json({ error: 'Nicht autorisiert' });
       }
+
+      // Identitätsnachweis zwingend: nur ein bereits in admin_subscriptions existierender alter Endpoint darf rotieren!
+      const { data: existing } = await supabase
+        .from('admin_subscriptions')
+        .select('id')
+        .eq('endpoint', oldEndpoint.trim())
+        .maybeSingle();
+
+      if (!existing) {
+        return res.status(403).json({ error: 'Nicht autorisiert: Unbekannte Subscription' });
+      }
+
+      await supabase.from('admin_subscriptions').delete().eq('endpoint', oldEndpoint.trim());
 
       // Neuen Endpoint sauber (de-dupliziert) speichern
       try { await supabase.from('admin_subscriptions').delete().eq('endpoint', subscription.endpoint); } catch (_) {}

@@ -11,6 +11,49 @@ const knowledgeEnricher = require('./knowledgeEnricher');
 const deepseekService = require('./deepseekService');
 const syncJobManager = require('./syncJobManager');
 const logger = require('../utils/logger');
+const {
+  isStrictUuid,
+  SHORT_INV_REGEX,
+  ICCID_REGEX,
+  SETUP_TOKEN_REGEX,
+} = require('../utils/security');
+
+const storeUtils = {
+  formatVolumeLabel(dataGb, isUnlimited = false) {
+    const gb = parseFloat(dataGb);
+    if (isUnlimited && (!Number.isFinite(gb) || gb <= 0)) {
+      return 'Unlimited';
+    }
+    if (Number.isFinite(gb) && gb > 0 && gb < 1) {
+      return `${Math.round(gb * 1000)} MB`;
+    }
+    if (Number.isFinite(gb) && gb > 0) {
+      const cleanGb = Number.isInteger(gb) ? gb : parseFloat(gb.toFixed(2));
+      return `${cleanGb} GB`;
+    }
+    return isUnlimited ? 'Unlimited' : '0 GB';
+  },
+
+  normalizeVolumeText(text) {
+    if (!text || typeof text !== 'string') return text;
+    let out = text.replace(/\b0\.50{1,2}\s*GB\b/gi, '500 MB');
+    out = out.replace(/\b(\d+)\.0+\s*GB\b/gi, '$1 GB');
+    out = out.replace(/\b(\d+\.\d*[1-9])0+\s*GB\b/gi, '$1 GB');
+    return out;
+  },
+
+  formatPriceEur(price) {
+    const n = Number(price);
+    return Number.isFinite(n) ? n.toFixed(2) : String(price ?? '');
+  },
+
+  maskIccid(iccid) {
+    if (!iccid) return null;
+    const digits = String(iccid).trim();
+    if (digits.length <= 4) return '••••';
+    return `•••• ${digits.slice(-4)}`;
+  },
+};
 
 const storefrontService = {
 
@@ -50,13 +93,21 @@ const storefrontService = {
   },
 
   /**
+   * Formatiert Datenvolumen ohne Postgres-Typ-Artefakte wie "30.000 GB" oder "1.000 GB".
+   */
+  _formatDataVolume(dataGb, isUnlimited = false) {
+    return storeUtils.formatVolumeLabel(dataGb, isUnlimited);
+  },
+
+  /**
    * Baut den Informationstext für einen Tarif.
    */
   _buildTariffText(tariff, shopUrl) {
     const isUnlimited = tariff.tariff_type?.startsWith('unlimited');
+    const volLabel = storeUtils.formatVolumeLabel(tariff.data_gb, isUnlimited);
     const dataVolume = isUnlimited
       ? 'Unbegrenztes Datenvolumen (Highspeed-Volumen inklusive)'
-      : `${tariff.data_gb} GB Datenvolumen`;
+      : `${volLabel} Datenvolumen`;
 
     const speedNote = tariff.speed_kbps
       ? `\nGeschwindigkeit Drosselung: Nach Highspeed-Verbrauch gedrosselt auf ${tariff.speed_kbps} kbps`
@@ -72,6 +123,7 @@ const storefrontService = {
     const productUrl = cleanShopUrl
       ? `${cleanShopUrl}/tariffs/${tariff.slug}`
       : '';
+    const formattedPrice = storeUtils.formatPriceEur(tariff.sale_price_eur);
 
     let text = `Tarifname: ${tariff.name}
 Kategorie: ${tariffTypeLabel}
@@ -79,7 +131,7 @@ Reiseziel: ${tariff.country_name} (${tariff.country_code})
 Region: ${tariff.region || 'Einzelnes Land'}
 Laufzeit: ${tariff.validity_days} Tage
 Datenvolumen: ${dataVolume}${speedNote}
-Preis: ${tariff.sale_price_eur} EUR
+Preis: ${formattedPrice} EUR
 `;
 
     if (productUrl) {
@@ -159,8 +211,12 @@ Preis: ${tariff.sale_price_eur} EUR
       }
 
       try {
-        // Neuen Content mit aktuellem Preis und Slug generieren
+        // Neuen Content mit aktuellem Preis und Slug generieren + Titel synchronisieren
         const newContent = this._buildTariffText(tariff, cleanShopUrl);
+        const isUnlimited = tariff.tariff_type?.startsWith('unlimited');
+        const volLabel = storeUtils.formatVolumeLabel(tariff.data_gb, isUnlimited);
+        const priceStr = storeUtils.formatPriceEur(tariff.sale_price_eur);
+        const newTitle = `${tariff.name} (${volLabel}, ${tariff.validity_days} Tage, ${priceStr} EUR)`.substring(0, 80);
         const newMeta = {
           ...entry.meta,
           price: tariff.sale_price_eur,
@@ -169,7 +225,7 @@ Preis: ${tariff.sale_price_eur} EUR
 
         await supabase
           .from('knowledge_base')
-          .update({ content: newContent, metadata: newMeta })
+          .update({ title: newTitle, content: newContent, metadata: newMeta })
           .eq('id', entry.row.id);
 
         // Sync-Flag in Storefront DB löschen
@@ -407,260 +463,413 @@ Preis: ${tariff.sale_price_eur} EUR
   },
 
   /**
-   * Holt eine Bestellung aus der DB anhand von ID, INV-Nummer, UUID, Checkout-Ref,
-   * Crypto-Session, ICCID oder Setup-Token.
+   * Repariert bestehende Wissensdatenbank-Einträge:
+   * - Entfernt ".000 GB" / ".500 GB" Tippfehler aus Postgres NUMERIC(10,3)
+   * - Synchronisiert veraltete Titel-Preise in db_sync-Einträgen auf den echten Content-Preis
    */
-  async getInvoice(invoiceId) {
-    if (!invoiceId) return null;
-    let cleanId = String(invoiceId).trim();
-    // Bereinige führende '#', 'INV-', 'INV:', 'INV_', Leerzeichen
-    cleanId = cleanId.replace(/^#+/, '').replace(/^INV[-_:\s]*/i, '').trim();
-    if (!cleanId) return null;
+  async repairKnowledgeBaseFormatting() {
+    let repaired = 0;
+    try {
+      const { data: rows, error } = await supabase
+        .from('knowledge_base')
+        .select('id, title, content, source_type');
 
-    // 1. Direkte Postgres-Abfrage mit Joins (schnell, unterstützt alle Varianten)
-    if (storefrontDb.query) {
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId);
-      const isShortHex = /^[0-9a-f]{6,12}$/i.test(cleanId);
-      const isIccid = /^89\d{10,22}$/.test(cleanId);
-
-      let sql = '';
-      let params = [];
-
-      if (isUuid) {
-        sql = `
-          SELECT o.*, t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
-          FROM orders o
-          LEFT JOIN tariffs t ON t.id = o.tariff_id
-          WHERE o.id::text = $1
-             OR o.checkout_ref = $1
-             OR o.id::text IN (SELECT unnest(order_ids) FROM crypto_sessions WHERE id::text = $1)
-          ORDER BY o.created_at DESC
-          LIMIT 10
-        `;
-        params = [cleanId];
-      } else if (isShortHex) {
-        // Z. B. erste 8 Stellen aus INV-A1B2C3D4 oder #A1B2C3D4
-        const prefix = cleanId.toLowerCase() + '%';
-        sql = `
-          SELECT o.*, t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
-          FROM orders o
-          LEFT JOIN tariffs t ON t.id = o.tariff_id
-          WHERE o.id::text ILIKE $1
-             OR o.checkout_ref ILIKE $1
-             OR o.setup_token ILIKE $1
-             OR o.id::text IN (
-               SELECT unnest(order_ids) FROM crypto_sessions WHERE id::text ILIKE $1
-             )
-          ORDER BY o.created_at DESC
-          LIMIT 10
-        `;
-        params = [prefix];
-      } else if (isIccid) {
-        sql = `
-          SELECT o.*, t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
-          FROM orders o
-          LEFT JOIN tariffs t ON t.id = o.tariff_id
-          WHERE o.iccid = $1 OR o.top_up_iccid = $1
-          ORDER BY o.created_at DESC
-          LIMIT 10
-        `;
-        params = [cleanId];
-      } else {
-        sql = `
-          SELECT o.*, t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
-          FROM orders o
-          LEFT JOIN tariffs t ON t.id = o.tariff_id
-          WHERE o.setup_token = $1
-             OR o.id::text ILIKE $2
-             OR o.checkout_ref ILIKE $2
-          ORDER BY o.created_at DESC
-          LIMIT 10
-        `;
-        params = [cleanId, cleanId + '%'];
+      if (error || !Array.isArray(rows)) {
+        return { repaired: 0, error: error?.message || null };
       }
 
+      for (const row of rows) {
+        const origTitle = row.title || '';
+        const origContent = row.content || '';
+        const newContent = storeUtils.normalizeVolumeText(origContent);
+        let newTitle = storeUtils.normalizeVolumeText(origTitle);
+
+        // Für db_sync: Prüfe ob Titel einen veralteten Preis (z. B. 17.39 EUR vs. Content 17.69 EUR) enthält
+        if (row.source_type === 'db_sync' && newContent) {
+          const priceMatch = newContent.match(/^Preis:\s*([0-9]+(?:[.,][0-9]+)?)\s*EUR/im);
+          const nameMatch = newContent.match(/^Tarifname:\s*(.+)$/im);
+          const daysMatch = newContent.match(/^Laufzeit:\s*(\d+)\s*Tage/im);
+          const volMatch = newContent.match(/^Datenvolumen:\s*(.+)$/im);
+          if (priceMatch && nameMatch) {
+            const cleanPrice = storeUtils.formatPriceEur(priceMatch[1].replace(',', '.'));
+            let volShort = '';
+            if (volMatch) {
+              if (/unbegrenzt/i.test(volMatch[1])) volShort = 'Unlimited';
+              else volShort = storeUtils.normalizeVolumeText(volMatch[1].replace(/\s*Datenvolumen.*/i, '').trim());
+            }
+            const parts = [volShort, daysMatch ? `${daysMatch[1]} Tage` : null, `${cleanPrice} EUR`].filter(Boolean);
+            const expectedTitle = `${nameMatch[1].trim()} (${parts.join(', ')})`.substring(0, 80);
+            if (newTitle && newTitle !== expectedTitle) {
+              // Nur korrigieren wenn Preis im Titel abweicht oder .000/.500 enthielt
+              const titlePriceMatch = origTitle.match(/([0-9]+(?:[.,][0-9]+)?)\s*EUR/i);
+              const normalizedTitlePrice = titlePriceMatch ? storeUtils.formatPriceEur(titlePriceMatch[1].replace(',', '.')) : null;
+              if (normalizedTitlePrice !== cleanPrice || origTitle !== newTitle) {
+                newTitle = expectedTitle;
+              }
+            }
+          }
+        }
+
+        if (newContent !== origContent || newTitle !== origTitle) {
+          const { error: updErr } = await supabase
+            .from('knowledge_base')
+            .update({ title: newTitle, content: newContent })
+            .eq('id', row.id);
+          if (!updErr) repaired++;
+        }
+      }
+
+      if (repaired > 0) {
+        logger.info(`[KB Repair] ✅ ${repaired} Wissenseinträge (.000 GB / Titelpreise) bereinigt.`);
+      }
+      return { repaired };
+    } catch (err) {
+      logger.warn(`[KB Repair] Fehler: ${err.message}`);
+      return { repaired, error: err.message };
+    }
+  },
+
+  /**
+   * Klassifiziert Bestell-Kennungen strikt BEFORE SQL ausgeführt wird.
+   * Akzeptiert öffentlich AUSSCHLIESSLICH vollständige 36-stellige UUIDs.
+   */
+  classifyOrderLookupInput(rawInput) {
+    if (!rawInput || typeof rawInput !== 'string') {
+      return { valid: false, reason: 'INCOMPLETE_OR_INVALID_ID', cleaned: '' };
+    }
+
+    let cleaned = rawInput.trim().replace(/^["'`]+|["'`]+$/g, '').trim();
+    if (!cleaned || cleaned.length > 64) {
+      return { valid: false, reason: 'INCOMPLETE_OR_INVALID_ID', cleaned };
+    }
+
+    // Führendes '#' oder 'INV-' nur bereinigen, um zwischen Kurz-ID und ungültigem Input zu unterscheiden
+    const strippedInv = cleaned.replace(/^#+/, '').replace(/^INV[-_:\s]*/i, '').trim();
+
+    // Multi-IDs, Wildcards, SQL-Metazeichen, Slashes oder Leerzeichen sofort blockieren
+    if (/[\s%_*'";/\\()=<>\n\r]/.test(strippedInv)) {
+      return { valid: false, reason: 'INCOMPLETE_OR_INVALID_ID', cleaned: strippedInv };
+    }
+
+    if (isStrictUuid(strippedInv)) {
+      return { valid: true, normalizedUuid: strippedInv.toLowerCase(), cleaned: strippedInv.toLowerCase() };
+    }
+
+    if (ICCID_REGEX.test(strippedInv)) {
+      return { valid: false, reason: 'ICCID_NOT_ALLOWED', cleaned: strippedInv };
+    }
+
+    if (SHORT_INV_REGEX.test(cleaned)) {
+      return { valid: false, reason: 'SHORT_INV_ID', cleaned: strippedInv.toUpperCase() };
+    }
+
+    return { valid: false, reason: 'INCOMPLETE_OR_INVALID_ID', cleaned: strippedInv };
+  },
+
+  /**
+   * Holt Bestellungen manipulationssicher aus der DB.
+   * - Öffentlicher Modus (adminMode = false): NUR exakte 36-stellige UUID, KEIN LIKE/ILIKE,
+   *   KEINE Präfix-Suche, KEINE ICCID-Suche, KEINE 8-Hex Kurz-ID, KEIN Cross-Customer Grouping.
+   * - Admin-Modus (adminMode = true, nur nach JWT-Auth): unterstützt zusätzlich exakte setup_token,
+   *   exakte ICCID oder exakte 8-Hex INV-ID (einzelner Treffer), weiterhin OHNE Wildcards.
+   */
+  async getInvoice(invoiceId, options = {}) {
+    const adminMode = Boolean(options && options.adminMode);
+    if (!invoiceId || typeof invoiceId !== 'string') return null;
+
+    if (!adminMode) {
+      const check = this.classifyOrderLookupInput(invoiceId);
+      if (!check.valid || !check.normalizedUuid) {
+        return null;
+      }
+      const exactUuid = check.normalizedUuid;
+
+      if (storefrontDb.query) {
+        try {
+          // 1. Exakter Treffer auf checkout_ref (gruppiert ausschließlich eSIMs derselben Bestellung)
+          const byRef = await storefrontDb.query(
+            `SELECT o.id, o.tariff_id, o.status, o.amount_eur, o.iccid, o.apn, o.checkout_ref, o.created_at,
+                    t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
+             FROM orders o
+             LEFT JOIN tariffs t ON t.id = o.tariff_id
+             WHERE o.checkout_ref = $1
+             ORDER BY o.created_at ASC
+             LIMIT 20`,
+            [exactUuid]
+          );
+          if (byRef.rows && byRef.rows.length > 0) {
+            const primary = { ...byRef.rows[0] };
+            primary.items = byRef.rows;
+            primary.matchedBy = 'checkout_ref';
+            primary.queriedUuid = exactUuid;
+            return primary;
+          }
+
+          // 2. Exakter Treffer auf orders.id (nur genau diese eine Bestellung)
+          const byId = await storefrontDb.query(
+            `SELECT o.id, o.tariff_id, o.status, o.amount_eur, o.iccid, o.apn, o.checkout_ref, o.created_at,
+                    t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
+             FROM orders o
+             LEFT JOIN tariffs t ON t.id = o.tariff_id
+             WHERE o.id = $1::uuid
+             LIMIT 1`,
+            [exactUuid]
+          );
+          if (byId.rows && byId.rows.length > 0) {
+            const primary = { ...byId.rows[0] };
+            primary.items = [byId.rows[0]];
+            primary.matchedBy = 'order_id';
+            primary.queriedUuid = exactUuid;
+            return primary;
+          }
+
+          // 3. Exakter Treffer auf crypto_sessions.id
+          const sessRes = await storefrontDb.query(
+            `SELECT id, order_ids FROM crypto_sessions WHERE id = $1::uuid LIMIT 1`,
+            [exactUuid]
+          );
+          if (sessRes.rows && sessRes.rows.length > 0 && Array.isArray(sessRes.rows[0].order_ids)) {
+            const validIds = sessRes.rows[0].order_ids.filter(isStrictUuid);
+            if (validIds.length > 0) {
+              const bySession = await storefrontDb.query(
+                `SELECT o.id, o.tariff_id, o.status, o.amount_eur, o.iccid, o.apn, o.checkout_ref, o.created_at,
+                        t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
+                 FROM orders o
+                 LEFT JOIN tariffs t ON t.id = o.tariff_id
+                 WHERE o.id = ANY($1::uuid[])
+                 ORDER BY o.created_at ASC
+                 LIMIT 20`,
+                [validIds]
+              );
+              if (bySession.rows && bySession.rows.length > 0) {
+                const primary = { ...bySession.rows[0] };
+                primary.items = bySession.rows;
+                primary.matchedBy = 'crypto_session';
+                primary.queriedUuid = exactUuid;
+                return primary;
+              }
+            }
+          }
+          return null;
+        } catch (err) {
+          logger.error(`[Storefront Invoice] Postgres Fehler: ${err.message}`);
+          return null;
+        }
+      }
+
+      // QueryBuilder Fallback (ebenfalls strikt nur exakte UUID-Gleichheit)
+      let { data: rows } = await storefrontDb
+        .from('orders')
+        .select('id, tariff_id, status, amount_eur, iccid, apn, checkout_ref, created_at')
+        .eq('checkout_ref', exactUuid);
+
+      let matchedBy = 'checkout_ref';
+      if (!rows || rows.length === 0) {
+        const resById = await storefrontDb
+          .from('orders')
+          .select('id, tariff_id, status, amount_eur, iccid, apn, checkout_ref, created_at')
+          .eq('id', exactUuid);
+        rows = resById.data || [];
+        matchedBy = 'order_id';
+      }
+      if (!rows || rows.length === 0) return null;
+
+      const primary = { ...rows[0], matchedBy, queriedUuid: exactUuid, items: rows };
+      if (primary.tariff_id) {
+        try {
+          const { data: tariff } = await storefrontDb
+            .from('tariffs')
+            .select('name')
+            .eq('id', primary.tariff_id)
+            .maybeSingle();
+          if (tariff?.name) primary.tariff_name = tariff.name;
+        } catch (_) {}
+      }
+      return primary;
+    }
+
+    // ── Authentifizierter Admin-Modus (JWT-geschützt) ────────────────────────
+    let cleanAdminId = String(invoiceId).trim().replace(/^#+/, '').replace(/^INV[-_:\s]*/i, '').trim();
+    if (!cleanAdminId || cleanAdminId.length > 64 || /[\s%_*'";/\\()=<>]/.test(cleanAdminId)) {
+      return null;
+    }
+
+    if (storefrontDb.query) {
       try {
-        const res = await storefrontDb.query(sql, params);
-        if (res.rows && res.rows.length > 0) {
-          const primary = res.rows[0];
-          primary.items = res.rows;
-          return primary;
+        if (isStrictUuid(cleanAdminId)) {
+          const r = await storefrontDb.query(
+            `SELECT o.*, t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
+             FROM orders o LEFT JOIN tariffs t ON t.id = o.tariff_id
+             WHERE o.id = $1::uuid OR o.checkout_ref = $1
+             ORDER BY o.created_at ASC LIMIT 20`,
+            [cleanAdminId.toLowerCase()]
+          );
+          if (r.rows?.length) {
+            const p = { ...r.rows[0] };
+            p.items = r.rows;
+            return p;
+          }
+        } else if (SETUP_TOKEN_REGEX.test(cleanAdminId)) {
+          const r = await storefrontDb.query(
+            `SELECT o.*, t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
+             FROM orders o LEFT JOIN tariffs t ON t.id = o.tariff_id
+             WHERE o.setup_token = $1 LIMIT 1`,
+            [cleanAdminId]
+          );
+          if (r.rows?.length) {
+            const p = { ...r.rows[0] };
+            p.items = [r.rows[0]];
+            return p;
+          }
+        } else if (ICCID_REGEX.test(cleanAdminId)) {
+          const r = await storefrontDb.query(
+            `SELECT o.*, t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
+             FROM orders o LEFT JOIN tariffs t ON t.id = o.tariff_id
+             WHERE o.iccid = $1 OR o.top_up_iccid = $1
+             ORDER BY o.created_at DESC LIMIT 1`,
+            [cleanAdminId]
+          );
+          if (r.rows?.length) {
+            const p = { ...r.rows[0] };
+            p.items = [r.rows[0]];
+            return p;
+          }
+        } else if (/^[0-9a-f]{8}$/i.test(cleanAdminId)) {
+          const r = await storefrontDb.query(
+            `SELECT o.*, t.name as tariff_name, t.country_name, t.country_code, t.flag_emoji, t.data_gb, t.validity_days
+             FROM orders o LEFT JOIN tariffs t ON t.id = o.tariff_id
+             WHERE SUBSTRING(o.id::text, 1, 8) = LOWER($1)
+             ORDER BY o.created_at DESC LIMIT 1`,
+            [cleanAdminId.toLowerCase()]
+          );
+          if (r.rows?.length) {
+            const p = { ...r.rows[0] };
+            p.items = [r.rows[0]];
+            return p;
+          }
         }
       } catch (err) {
-        logger.error(`[Storefront Invoice] Postgres Fehler: ${err.message}`);
+        logger.error(`[Storefront Admin Invoice] Postgres Fehler: ${err.message}`);
       }
     }
 
-    // 2. Fallback über QueryBuilder
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId);
-    let query = storefrontDb.from('orders').select('*');
-    if (isUuid) {
-      query = query.eq('id', cleanId);
-    } else {
-      query = query.or(`iccid.eq.${cleanId},top_up_iccid.eq.${cleanId},setup_token.eq.${cleanId}`);
-    }
-
-    const { data: order, error } = await query.maybeSingle();
-    if (error) {
-      logger.error(`[Storefront Invoice] DB Fehler: ${error.message}`);
-      throw error;
-    }
-    if (!order) return null;
-
-    let tariffName = 'eSIM Tarif';
-    if (order.tariff_id) {
-      try {
-        const { data: tariff } = await storefrontDb
-          .from('tariffs')
-          .select('name')
-          .eq('id', order.tariff_id)
-          .maybeSingle();
-        if (tariff?.name) {
-          tariffName = tariff.name;
-        }
-      } catch (_) {}
-    }
-
-    return {
-      ...order,
-      tariff_name: tariffName
-    };
+    return null;
   },
 
   /**
-   * Formatiert Bestelldaten als kompakten Echtzeit-Kontext für den AI-Systemprompt.
+   * Sicherheits-Deaktivierung: Sensible Bestelldaten dürfen NIEMALS in den LLM-Prompt gelangen
+   * (verhindert Prompt-Injection-Extraktion von internen Feldern).
    */
-  formatInvoiceForAI(order, shopUrl) {
-    if (!order) return null;
-    const cleanShopUrl = (shopUrl || 'https://puresim.net').trim().replace(/\/$/, '');
-    const shortId = order.id ? order.id.slice(0, 8).toUpperCase() : 'UNKNOWN';
-    const orderRef = order.checkout_ref || order.id;
-    const overviewUrl = `${cleanShopUrl}/order?ref=${orderRef}`;
-    const setupUrl = order.setup_token ? `${cleanShopUrl}/setup-view/${order.setup_token}` : overviewUrl;
-
-    const itemsSummary = (order.items && order.items.length > 1)
-      ? order.items.map((it, idx) => `  ${idx + 1}. ${it.tariff_name || 'eSIM'} (Status: ${it.status}, ICCID: ${it.iccid || 'in Zuteilung'})`).join('\n')
-      : null;
-
-    return `ECHTZEIT-BESTELLDATEN AUS DEM PURESIM SHOP-SYSTEM:
-- Bestell-ID: INV-${shortId} (Vollständige UUID: ${order.id})
-- Status: ${order.status} (${order.status === 'completed' ? 'Erfolgreich abgeschlossen & eSIM aktiv' : order.status === 'paid' ? 'Bezahlt, eSIM wird beim Provider eingerichtet' : order.status === 'provisioning' ? 'Wird beim Netzbetreiber eingerichtet (1-3 Min.)' : order.status === 'pending' ? 'Zahlung noch ausstehend / offen' : order.status})
-- Produkt: ${order.tariff_name || 'eSIM Paket'}
-- Betrag: ${order.amount_eur ? Number(order.amount_eur).toFixed(2) + ' EUR' : 'Unbekannt'}
-- Datum: ${order.created_at ? new Date(order.created_at).toLocaleString('de-DE', { timeZone: 'Europe/Berlin' }) : 'Unbekannt'}
-${order.iccid ? `- ICCID: ${order.iccid}` : ''}
-${order.smdp_address ? `- SM-DP+ Adresse: ${order.smdp_address}` : ''}
-${order.activation_code ? `- Aktivierungscode: ${order.activation_code}` : ''}
-- APN: ${order.apn || 'internet'}
-- Link zur eSIM-Einrichtung (QR-Code): ${setupUrl}
-- Link zur Bestellübersicht: ${overviewUrl}
-${itemsSummary ? `- Bestellte eSIMs im Paket:\n${itemsSummary}` : ''}`;
+  formatInvoiceForAI() {
+    return '';
   },
 
   /**
-   * Formatiert Bestellungsinformationen manipulationssicher für den Kunden.
+   * Formatiert Bestellungsinformationen datensparsam & manipulationssicher für den Kunden.
+   * Gibt NIEMALS Aktivierungscodes, SM-DP+, Setup-Tokens/QR-Links, volle ICCIDs,
+   * E-Mail-Adressen oder interne Fehlertexte aus.
    */
-  formatInvoiceForCustomer(order, shopUrl, platform = 'web_widget') {
-    if (!order) return 'Es konnte keine Bestellung mit dieser Kennung gefunden werden. Bitte prüfe deine Bestell-ID oder wende dich an unseren Support.';
+  formatInvoiceForCustomer(order, shopUrl, platform = 'web_widget', lang = 'de') {
+    const isEn = String(lang || 'de').toLowerCase().startsWith('en');
+    if (!order) {
+      return isEn
+        ? 'No order was found for this full 36-character order UUID. Please double-check your order reference or contact support via the Shop Ticket System.'
+        : 'Es wurde keine Bestellung zu dieser vollständigen 36-stelligen Bestell-UUID gefunden. Bitte prüfe deine Bestell-Referenz oder erstelle ein Ticket über das Shop Ticket System.';
+    }
 
     const isTelegram = (platform === 'telegram');
     const cleanShopUrl = (shopUrl || 'https://puresim.net').trim().replace(/\/$/, '');
-    const shortId = order.id ? order.id.slice(0, 8).toUpperCase() : 'BESTELLUNG';
-    const orderRef = order.checkout_ref || order.id;
-    const overviewUrl = `${cleanShopUrl}/order?ref=${orderRef}`;
+    const shortId = order.id ? String(order.id).slice(0, 8).toUpperCase() : 'BESTELLUNG';
 
-    const statusMap = {
-      completed:    { text: 'Aktiv / Bereit zur Installation', emoji: '✅' },
-      paid:         { text: 'Bezahlt (wird eingerichtet)', emoji: '💳' },
-      provisioning: { text: 'Wird eingerichtet (dauert 1–3 Min.)', emoji: '🔄' },
-      pending:      { text: 'Ausstehend / Noch nicht bezahlt', emoji: '⏳' },
-      failed:       { text: 'Fehlgeschlagen', emoji: '❌' },
-      refunded:     { text: 'Erstattet', emoji: '↩️' },
-      expired:      { text: 'Abgelaufen', emoji: '⌛' },
-      cancelled:    { text: 'Storniert', emoji: '🚫' }
+    const statusMapDe = {
+      completed:        { text: 'Aktiv / Bereit zur Installation', emoji: '✅' },
+      paid:             { text: 'Bezahlt (wird eingerichtet)', emoji: '💳' },
+      provisioning:     { text: 'Wird eingerichtet (dauert 1–3 Min.)', emoji: '🔄' },
+      processing:       { text: 'In Bearbeitung', emoji: '🔄' },
+      pending:          { text: 'Ausstehend / Noch nicht bezahlt', emoji: '⏳' },
+      awaiting_payment: { text: 'Zahlung ausstehend', emoji: '⏳' },
+      review:           { text: 'In Prüfung', emoji: '🔍' },
+      failed:           { text: 'Fehlgeschlagen', emoji: '❌' },
+      refunded:         { text: 'Erstattet', emoji: '↩️' },
+      expired:          { text: 'Abgelaufen', emoji: '⌛' },
+      cancelled:        { text: 'Storniert', emoji: '🚫' }
+    };
+    const statusMapEn = {
+      completed:        { text: 'Active / Ready for installation', emoji: '✅' },
+      paid:             { text: 'Paid (provisioning)', emoji: '💳' },
+      provisioning:     { text: 'Provisioning (takes 1–3 min.)', emoji: '🔄' },
+      processing:       { text: 'Processing', emoji: '🔄' },
+      pending:          { text: 'Pending / Awaiting payment', emoji: '⏳' },
+      awaiting_payment: { text: 'Awaiting payment', emoji: '⏳' },
+      review:           { text: 'Under review', emoji: '🔍' },
+      failed:           { text: 'Failed', emoji: '❌' },
+      refunded:         { text: 'Refunded', emoji: '↩️' },
+      expired:          { text: 'Expired', emoji: '⌛' },
+      cancelled:        { text: 'Cancelled', emoji: '🚫' }
     };
 
-    const status = statusMap[order.status] || { text: order.status || 'Unbekannt', emoji: 'ℹ️' };
+    const statusMap = isEn ? statusMapEn : statusMapDe;
+    const status = statusMap[order.status] || { text: isEn ? 'Status available' : 'Status hinterlegt', emoji: 'ℹ️' };
     const dateStr = order.created_at
-      ? new Date(order.created_at).toLocaleString('de-DE', { timeZone: 'Europe/Berlin' })
-      : 'Unbekannt';
+      ? new Date(order.created_at).toLocaleString(isEn ? 'en-GB' : 'de-DE', { timeZone: 'Europe/Berlin' })
+      : (isEn ? 'Unknown' : 'Unbekannt');
 
     const b = (str) => isTelegram ? `<b>${str}</b>` : str;
     const code = (str) => isTelegram ? `<code>${str}</code>` : str;
 
-    const countItems = (order.items && order.items.length > 1) ? order.items.length : 1;
-    const title = countItems > 1 ? `📋 PureSim Bestellübersicht (${countItems} eSIMs)` : `📋 PureSim Bestellübersicht`;
+    const items = Array.isArray(order.items) && order.items.length > 0 ? order.items : [order];
+    const totalEur = items.reduce((acc, it) => acc + (Number(it.amount_eur) || 0), 0) || (Number(order.amount_eur) || 0);
+    const countItems = items.length;
+    const title = isEn
+      ? (countItems > 1 ? `📋 PureSim Order Status (${countItems} eSIMs)` : '📋 PureSim Order Status')
+      : (countItems > 1 ? `📋 PureSim Bestellstatus (${countItems} eSIMs)` : '📋 PureSim Bestellstatus');
 
     const lines = [
       b(title),
-      `📄 Bestellnummer: ${code('INV-' + shortId)}`,
-      `📅 Datum: ${dateStr}`,
-      `📦 Produkt: ${b(order.tariff_name || 'eSIM Paket')}`,
-      order.amount_eur ? `💰 Betrag: ${Number(order.amount_eur).toFixed(2)} EUR` : null,
+      `📄 ${isEn ? 'Order ID' : 'Bestellnummer'}: ${code('INV-' + shortId)}`,
+      `📅 ${isEn ? 'Date' : 'Datum'}: ${dateStr}`,
+      `📦 ${isEn ? 'Product' : 'Produkt'}: ${b(order.tariff_name || 'eSIM')}`,
+      totalEur > 0 ? `💰 ${isEn ? 'Total' : 'Betrag'}: ${totalEur.toFixed(2)} EUR` : null,
       `🚦 Status: ${status.emoji} ${b(status.text)}`,
     ].filter(Boolean);
 
-    if (order.iccid) {
-      lines.push(`🔑 ICCID: ${code(order.iccid)}`);
+    const maskedPrimaryIccid = storeUtils.maskIccid(order.iccid);
+    if (maskedPrimaryIccid) {
+      lines.push(`🔑 ICCID: ${code(maskedPrimaryIccid)}`);
     }
 
-    // Wenn mehrere eSIMs im Paket
-    if (order.items && order.items.length > 1) {
+    if (items.length > 1) {
       lines.push('');
-      lines.push(b('📦 Enthaltene eSIMs:'));
-      order.items.forEach((it, i) => {
-        const itStatus = statusMap[it.status]?.text || it.status;
-        lines.push(`${i + 1}. ${b(it.tariff_name || 'eSIM')} — ${itStatus}`);
-        if (it.iccid) lines.push(`   ICCID: ${code(it.iccid)}`);
-        if (it.setup_token) {
-          lines.push(`   Einrichtung: ${cleanShopUrl}/setup-view/${it.setup_token}`);
-        }
+      lines.push(b(isEn ? '📦 Included eSIMs:' : '📦 Enthaltene eSIMs:'));
+      items.forEach((it, i) => {
+        const itStatus = statusMap[it.status]?.text || (isEn ? 'Processing' : 'In Bearbeitung');
+        const maskedItIccid = storeUtils.maskIccid(it.iccid);
+        const suffix = maskedItIccid ? ` (ICCID ${maskedItIccid})` : '';
+        lines.push(`${i + 1}. ${b(it.tariff_name || 'eSIM')} — ${itStatus}${suffix}`);
       });
     }
 
-    // Wenn bereit, zeige Installationsdetails
     if (order.status === 'completed') {
       lines.push('');
-      lines.push(b('⚙️ Installationsdaten:'));
-      if (order.smdp_address) {
-        lines.push(`• SM-DP+ Adresse: ${code(order.smdp_address)}`);
-      }
-      if (order.activation_code) {
-        lines.push(`• Aktivierungscode: ${code(order.activation_code)}`);
-      }
       lines.push(`• APN: ${code(order.apn || 'internet')}`);
-
-      if (order.setup_token) {
-        const setupUrl = `${cleanShopUrl}/setup-view/${order.setup_token}`;
-        lines.push('');
-        lines.push(b('📲 eSIM Installation & QR-Code:'));
-        lines.push(setupUrl);
-      } else if (order.qr_code_url) {
-        lines.push('');
-        lines.push(b('📲 QR-Code zur Installation:'));
-        lines.push(order.qr_code_url);
-      }
-    } else if (order.status === 'paid' || order.status === 'provisioning') {
+    } else if (order.status === 'pending' && order.matchedBy === 'checkout_ref' && order.queriedUuid) {
       lines.push('');
-      lines.push('ℹ️ Deine eSIM wird gerade beim Provider bereitgestellt (1–3 Minuten). Den aktuellen Status kannst du hier verfolgen:');
-      lines.push(overviewUrl);
-    } else if (order.status === 'pending') {
-      lines.push('');
-      lines.push('⚠️ Die Zahlung für diese Bestellung ist noch ausstehend. Hier kannst du die Bestellung abschließen:');
-      lines.push(overviewUrl);
-    } else if (order.status === 'failed' && order.error_message) {
-      lines.push('');
-      lines.push(`❌ Hinweis: ${order.error_message}`);
+      lines.push(isEn
+        ? '⚠️ Payment for this order is still pending. You can complete it here:'
+        : '⚠️ Die Zahlung für diese Bestellung ist noch ausstehend. Hier kannst du die Bestellung abschließen:');
+      lines.push(`${cleanShopUrl}/order?ref=${order.queriedUuid}`);
     }
 
-    // Ergänzender Link zur Web-Bestellübersicht
-    if (order.status === 'completed') {
-      lines.push('');
-      lines.push(`🌐 Alle Details online: ${overviewUrl}`);
-    }
+    lines.push('');
+    lines.push(isEn
+      ? '🔒 For your security, activation codes, SM-DP+ addresses, QR setup links, and full ICCIDs are never shown in public chat. Please use the personal installation link in your confirmation email, your PureSim customer account, or open a ticket in the Shop Ticket System.'
+      : '🔒 Aus Sicherheitsgründen werden Aktivierungscodes, SM-DP+ Adressen, QR-Einrichtungslinks und vollständige ICCIDs niemals im öffentlichen Chat angezeigt. Nutze dafür bitte deinen persönlichen Link aus der Bestätigungs-E-Mail, dein PureSim-Kundenkonto oder das Shop Ticket System.');
 
     return lines.join('\n');
   }
 };
+
+storefrontService._formatVolumeLabel = storeUtils.formatVolumeLabel;
+storefrontService._normalizeVolumeText = storeUtils.normalizeVolumeText;
 
 module.exports = storefrontService;

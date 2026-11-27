@@ -7,11 +7,15 @@ const logger           = require('../utils/logger');
 const countryTranslator = require('../utils/countryTranslator');
 const botDetector      = require('../utils/botDetector');
 const botSecurityService = require('../services/botSecurityService');
+const {
+  checkSlidingWindow,
+  redactSensitiveHistoryContent,
+} = require('../utils/security');
 
 router.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Chat-ID');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Chat-ID, X-Visitor-ID');
   if (req.method === 'OPTIONS') return res.sendStatus(200);
   next();
 });
@@ -51,11 +55,14 @@ router.post('/beacon', async (req, res) => {
       });
       return res.json({ ok: true, ignored: 'bot' });
     }
-    const visitorId = (req.body.visitorId || '').trim().substring(0, 64) || null;
+    const visitorId = (req.headers['x-visitor-id'] || req.body.visitorId || '').trim().substring(0, 64) || null;
     const passedCid = req.headers['x-chat-id'] || req.body.chatId || null;
-    const { chatId, isNew, visitorNumber } = await visitorService.getOrCreateVisitor(
+    const { chatId, isNew, visitorNumber, rateLimited } = await visitorService.getOrCreateVisitor(
       ip, req.headers['user-agent'], req.body.fingerprint, visitorId, passedCid
     );
+    if (rateLimited || !chatId) {
+      return res.status(429).json({ ok: false, error: 'Too many requests' });
+    }
 
     res.json({ ok: true, chatId, visitorNumber });
 
@@ -200,11 +207,14 @@ router.post('/init', async (req, res) => {
       });
       return res.json({ banned: true, message: 'Bot access ignored.' });
     }
-    const visitorId = (req.body.visitorId || '').trim().substring(0, 64) || null;
+    const visitorId = (req.headers['x-visitor-id'] || req.body.visitorId || '').trim().substring(0, 64) || null;
     const passedCid = req.headers['x-chat-id'] || req.body.chatId || null;
-    const { chatId, isNew, visitorNumber } = await visitorService.getOrCreateVisitor(
+    const { chatId, isNew, visitorNumber, rateLimited } = await visitorService.getOrCreateVisitor(
       ip, req.headers['user-agent'], req.body.fingerprint, visitorId, passedCid
     );
+    if (rateLimited || !chatId) {
+      return res.status(429).json({ banned: true, message: 'Zu viele Anfragen. Bitte warte kurz.' });
+    }
     const banCheck = await visitorService.isBanned(ip, chatId);
     if (banCheck.banned) return res.json({ banned: true, message: 'Zugang gesperrt.' });
 
@@ -254,8 +264,8 @@ router.post('/init', async (req, res) => {
 
 /**
  * Express-Endpoint: /api/widget/identify
- * Ermöglicht der Storefront (z. B. nach Auth-Login oder Checkout-Eingabe),
- * den aktuellen Besucher eindeutig zu identifizieren.
+ * Ordnet einem aktiven Widget-Besucher im Backend Metadaten für Mitarbeiter zu.
+ * WICHTIG: Gibt NIEMALS Kundendaten (info / E-Mail / Name / Umsätze) in der HTTP-Antwort zurück!
  */
 router.post('/identify', async (req, res) => {
   try {
@@ -263,19 +273,30 @@ router.post('/identify', async (req, res) => {
       return res.json({ success: true, ignored: 'bot' });
     }
 
+    const ip = visitorService._getClientIp(req);
     const chatId = req.headers['x-chat-id'] || req.body.chatId;
+    const visitorId = (req.headers['x-visitor-id'] || req.body.visitorId || '').trim().substring(0, 64) || null;
     if (!chatId) return res.status(400).json({ error: 'Missing chatId' });
+
+    const idRl = checkSlidingWindow('widget_identify_ip', ip, 10, 10 * 60 * 1000);
+    if (!idRl.allowed) {
+      return res.status(429).json({ success: false, error: 'Too many requests' });
+    }
+
+    const access = await visitorService.verifyChatAccess(chatId, ip, visitorId);
+    if (!access.allowed) {
+      return res.status(403).json({ success: false, error: 'Invalid session' });
+    }
 
     const result = await visitorService.identifyVisitor(chatId, {
       email: req.body.email,
       userId: req.body.userId,
       checkoutRef: req.body.checkoutRef,
-      iccid: req.body.iccid,
       name: req.body.customerName || req.body.name
     });
 
     if (result.found && result.info) {
-      // Wenn der Kunde identifiziert wurde, sofort eine Push an den Admin senden
+      // Nur intern für Mitarbeiter-Push, niemals an den öffentlichen Client zurückgeben!
       const notifService = require('../services/notificationService');
       await notifService.notifyVisitorActivity({
         chatId,
@@ -284,19 +305,30 @@ router.post('/identify', async (req, res) => {
       }).catch(() => {});
     }
 
-    res.json({ success: true, identified: result.found, info: result.info || null });
+    res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: 'Identify failed', message: err.message });
+    res.status(500).json({ error: 'Identify failed' });
   }
 });
 
 router.post('/message', async (req, res) => {
   try {
     const chatId = req.headers['x-chat-id'] || req.body.chatId;
+    const visitorId = (req.headers['x-visitor-id'] || req.body.visitorId || '').trim().substring(0, 64) || null;
     const text = (req.body.message || '').trim();
     const ip = visitorService._getClientIp(req);
 
     if (!chatId || !text) return res.status(400).json({ error: 'Missing data' });
+    if (text.length > 2000) {
+      return res.status(400).json({ error: 'Message too long' });
+    }
+
+    const access = await visitorService.verifyChatAccess(chatId, ip, visitorId);
+    if (!access.allowed) {
+      const status = access.reason === 'BANNED' ? 403 : 403;
+      return res.status(status).json({ error: 'Invalid chat session', reply: 'Ungültige Chat-Sitzung. Bitte Seite neu laden.' });
+    }
+
     const banCheck = await visitorService.isBanned(ip, chatId);
     if (banCheck.banned) return res.json({ banned: true, reply: 'Gesperrt.' });
 
@@ -314,9 +346,21 @@ router.post('/message', async (req, res) => {
 router.get('/history', async (req, res) => {
   try {
     const chatId = req.headers['x-chat-id'] || req.query.chatId;
+    const visitorId = (req.headers['x-visitor-id'] || req.query.visitorId || '').trim().substring(0, 64) || null;
+    const ip = visitorService._getClientIp(req);
+
+    const access = await visitorService.verifyChatAccess(chatId, ip, visitorId);
+    if (!access.allowed) {
+      return res.status(403).json({ messages: [] });
+    }
+
     const { data: msgs } = await supabase.from('messages').select('role, content, created_at')
       .eq('chat_id', chatId).neq('role', 'system').order('created_at', { ascending: true });
-    res.json({ messages: msgs || [] });
+    const sanitized = (msgs || []).map((m) => ({
+      ...m,
+      content: redactSensitiveHistoryContent(m.content),
+    }));
+    res.json({ messages: sanitized });
   } catch (err) { res.json({ messages: [] }); }
 });
 

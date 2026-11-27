@@ -31,7 +31,7 @@ function _postTrack(path, body, tries){
   try {
     return _safeFetch(API+path, {
       method: 'POST',
-      headers: { 'Content-Type':'application/json', 'X-Chat-ID': (chatId||'') },
+      headers: { 'Content-Type':'application/json', 'X-Chat-ID': (chatId||''), 'X-Visitor-ID': (_visitorId||'') },
       body: JSON.stringify(body),
       keepalive: true
     }).then(function(r){
@@ -796,7 +796,7 @@ function startSession(){
 
 function loadHist(){
   if(!chatId) return;
-  _safeFetch(API+'/api/widget/history',{headers:{'X-Chat-ID':chatId}})
+  _safeFetch(API+'/api/widget/history',{headers:{'X-Chat-ID':chatId,'X-Visitor-ID':(_visitorId||'')}})
   .then(function(r){return r.json();}).then(function(d){
     var msgs=d.messages||[],el=document.getElementById('vs25-msgs');
     if(msgs.length&&el&&!el.children.length){
@@ -812,7 +812,7 @@ function loadHist(){
 
 function pollNewMessages(){
   if(!chatId) return;
-  _safeFetch(API+'/api/widget/history',{headers:{'X-Chat-ID':chatId}})
+  _safeFetch(API+'/api/widget/history',{headers:{'X-Chat-ID':chatId,'X-Visitor-ID':(_visitorId||'')}})
   .then(function(r){return r.json();}).then(function(d){
     var msgs=d.messages||[];
     msgs.forEach(function(m){
@@ -845,7 +845,7 @@ function sendMsg(){
   inp.value='';inp.style.height='auto';
   hideFaq();addMsg('u',text);showTyp(true);
   document.getElementById('vs25-snd').disabled=true;
-  _safeFetch(API+'/api/widget/message',{method:'POST',headers:{'Content-Type':'application/json','X-Chat-ID':chatId},body:JSON.stringify({message:text,chatId})})
+  _safeFetch(API+'/api/widget/message',{method:'POST',headers:{'Content-Type':'application/json','X-Chat-ID':chatId,'X-Visitor-ID':(_visitorId||'')},body:JSON.stringify({message:text,chatId,visitorId:_visitorId})})
   .then(function(r){return r.json();}).then(function(d){
     showTyp(false);document.getElementById('vs25-snd').disabled=false;
     if(d.reply) addMsg('b',d.reply);
@@ -858,8 +858,8 @@ function toggleKI(){
   var isKIon=tog.checked;
   _handover=!isKIon;
   if(!chatId) return;
-  _safeFetch(API+'/api/widget/handover',{method:'POST',headers:{'Content-Type':'application/json','X-Chat-ID':chatId},
-    body:JSON.stringify({chatId,request:_handover})}).catch(function(){});
+  _safeFetch(API+'/api/widget/handover',{method:'POST',headers:{'Content-Type':'application/json','X-Chat-ID':chatId,'X-Visitor-ID':(_visitorId||'')},
+    body:JSON.stringify({chatId,visitorId:_visitorId,request:_handover})}).catch(function(){});
   if(_handover){
     addMsg('b', T.kiStaffAlert);
     setStatusUI('manual');
@@ -889,7 +889,7 @@ function startStatusPoll(){
   _statusInt=setInterval(function(){
     if(!chatId) return;
     pollNewMessages();
-    _safeFetch(API+'/api/widget/status',{headers:{'X-Chat-ID':chatId}})
+    _safeFetch(API+'/api/widget/status',{headers:{'X-Chat-ID':chatId,'X-Visitor-ID':(_visitorId||'')}})
     .then(function(r){
       if(!r || !r.ok){
         // Bei 404 oder Fehlern sofort Intervall stoppen und nicht wiederholen

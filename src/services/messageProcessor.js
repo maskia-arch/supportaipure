@@ -7,6 +7,11 @@ const abuseDetector       = require('./abuseDetector');
 const couponService       = require('./couponService');
 const clarityDetector     = require('./ai/clarityDetector');
 const logger              = require('../utils/logger');
+const {
+  isStrictUuid,
+  checkOrderLookupRateLimit,
+  recordFailedOrderLookup,
+} = require('../utils/security');
 
 let _settingsCache     = null;
 let _settingsCacheTime = 0;
@@ -14,10 +19,216 @@ const CACHE_TTL        = 30_000;
 
 const messageProcessor = {
 
+  _detectLang(text, metadata = {}) {
+    const metaLang = String(metadata?.lang || '').toLowerCase();
+    if (metaLang.startsWith('en')) return 'en';
+    if (metaLang.startsWith('de')) return 'de';
+    const t = String(text || '').toLowerCase();
+    if (/\b(order|invoice|hello|please|check|status|show|list|my|account|what|which|how|developer)\b/.test(t) &&
+        !/\b(bestellung|bestellnummer|tarif|datenvolumen|bitte|hallo|mein|meine|welche|was|wie|können|kannst)\b/.test(t)) {
+      return 'en';
+    }
+    return 'de';
+  },
+
+  _buildOrderSecurityMessage(reason, lang = 'de', retryAfterSec = 0, platform = 'web_widget') {
+    const isEn = String(lang).toLowerCase().startsWith('en');
+    const isTelegram = platform === 'telegram';
+    const code = (s) => (isTelegram ? `<code>${s}</code>` : s);
+
+    if (reason === 'RATE_LIMIT') {
+      const mins = Math.max(1, Math.ceil((retryAfterSec || 600) / 60));
+      return isEn
+        ? `⏳ Too many order lookup attempts. For security reasons, please wait ${mins} minute(s) or contact support via the Shop Ticket System.`
+        : `⏳ Zu viele Bestellabfragen in kurzer Zeit. Aus Sicherheitsgründen bitte ${mins} Minute(n) warten oder nutze das Shop Ticket System.`;
+    }
+
+    if (reason === 'MULTI_ID') {
+      return isEn
+        ? '🔒 For security reasons, only one complete 36-character Order UUID can be checked per request. You can view all your orders in your confirmation email, your PureSim customer account, or via the Shop Ticket System.'
+        : '🔒 Aus Sicherheitsgründen kann pro Anfrage immer nur eine einzelne, vollständige 36-stellige Bestell-UUID geprüft werden. Alle deine Bestellungen findest du in deinen Bestätigungs-E-Mails, in deinem PureSim-Kundenkonto oder über das Shop Ticket System.';
+    }
+
+    if (reason === 'SHORT_INV_ID') {
+      return isEn
+        ? `🔒 Short invoice numbers like INV-A1B2C3D4 cannot be queried in public chat for your privacy and security. Please provide your complete 36-character Order Reference (UUID) from your confirmation link (${code('/order xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx')}), or use your confirmation email / customer account / Shop Ticket System.`
+        : `🔒 Kurze Bestellnummern wie INV-A1B2C3D4 können aus Datenschutz- und Sicherheitsgründen im öffentlichen Chat nicht abgefragt werden. Bitte gib deine vollständige 36-stellige Bestell-Referenz (UUID) aus deinem Bestätigungslink an (${code('/order xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx')}) oder nutze deine Bestätigungs-E-Mail, dein Kundenkonto bzw. das Shop Ticket System.`;
+    }
+
+    if (reason === 'ICCID_NOT_ALLOWED') {
+      return isEn
+        ? `🔒 ICCIDs alone cannot be queried in public chat for security reasons. Please provide your complete 36-character Order Reference (UUID) via ${code('/order <36-char-UUID>')} or contact support via the Shop Ticket System.`
+        : `🔒 ICCIDs allein können aus Sicherheitsgründen im öffentlichen Chat nicht abgefragt werden. Bitte nutze deine vollständige 36-stellige Bestell-Referenz (UUID) über ${code('/order <36-stellige-UUID>')} oder erstelle ein Ticket über das Shop Ticket System.`;
+    }
+
+    if (reason === 'ACCOUNT_OR_LIST') {
+      return isEn
+        ? '🔒 In this public chat I do not have access to customer accounts, email addresses, or order lists. To check a specific order status, send /order <complete-36-char-UUID>, or log into your PureSim customer account / use the Shop Ticket System.'
+        : '🔒 In diesem öffentlichen Chat habe ich aus Sicherheitsgründen keinen Zugriff auf Kundenkonten, E-Mail-Adressen oder Bestelllisten. Für den Status einer konkreten Bestellung sende /order <vollständige-36-stellige-UUID>, oder melde dich in deinem PureSim-Kundenkonto an bzw. nutze das Shop Ticket System.';
+    }
+
+    if (reason === 'NOT_FOUND') {
+      return isEn
+        ? 'No order was found for that 36-character Order Reference (UUID). Please check your confirmation email or open a ticket in the Shop Ticket System.'
+        : 'Zu dieser vollständigen 36-stelligen Bestell-Referenz (UUID) wurde keine Bestellung gefunden. Bitte prüfe deine Bestätigungs-E-Mail oder nutze das Shop Ticket System.';
+    }
+
+    // INCOMPLETE_OR_INVALID_ID
+    return isEn
+      ? `🔒 Incomplete or invalid IDs cannot be queried for security reasons. Please send your complete 36-character Order Reference (UUID), e.g. ${code('/order xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx')}, or check your confirmation email / Shop Ticket System.`
+      : `🔒 Unvollständige oder ungültige IDs werden aus Sicherheitsgründen nicht abgefragt. Bitte sende deine vollständige 36-stellige Bestell-Referenz (UUID), z. B. ${code('/order xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx')}, oder prüfe deine Bestätigungs-E-Mail bzw. das Shop Ticket System.`;
+  },
+
+  _classifyMessageIntent(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return { type: 'none' };
+
+    // 1. Strikte Slash-Command-Firewall (kein /befehl darf je an das LLM gehen)
+    if (trimmed.startsWith('/')) {
+      const bareStartHelp = trimmed.match(/^\/(start|help|hilfe)(?:@[a-z0-9_]+)?$/i);
+      if (bareStartHelp) {
+        const cmd = bareStartHelp[1].toLowerCase();
+        return { type: cmd === 'start' ? 'slash_start' : 'slash_help' };
+      }
+      if (/^\/cancel(?:@[a-z0-9_]+)?$/i.test(trimmed)) {
+        return { type: 'slash_cancel' };
+      }
+      if (/^\/(?:order|orders|oder|ordr|bestellung|status|invoice|inv)(?:@[a-z0-9_]+)?$/i.test(trimmed)) {
+        return { type: 'slash_order_bare' };
+      }
+      const orderCmdMatch = trimmed.match(
+        /^\/(?:order|orders|oder|ordr|bestellung|status|invoice|inv)(?:@[a-z0-9_]+)?(?:[\s:-]+|(?=[0-9#%_*]))(.*)$/is
+      );
+      if (orderCmdMatch) {
+        return { type: 'slash_order_arg', arg: (orderCmdMatch[1] || '').trim() };
+      }
+      return { type: 'slash_unknown', command: trimmed.split(/\s+/)[0] };
+    }
+
+    // 2. Freitext-UUIDs erkennen
+    const uuids = Array.from(
+      new Set(trimmed.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) || [])
+    );
+    if (isStrictUuid(trimmed)) {
+      return { type: 'order_lookup', arg: trimmed };
+    }
+    if (uuids.length >= 2) {
+      return { type: 'rejected_order', reason: 'MULTI_ID' };
+    }
+    if (uuids.length === 1) {
+      return { type: 'order_lookup', arg: uuids[0] };
+    }
+
+    // 3. ICCIDs im Freitext (nicht in normalen Support-Sätzen wie "was ist eine ICCID")
+    if (/\b89\d{12,22}\b/.test(trimmed)) {
+      return { type: 'rejected_order', reason: 'ICCID_NOT_ALLOWED' };
+    }
+
+    // 4. Kurze INV-IDs im Freitext (z. B. "INV-45A61029", "#45A61029")
+    if (/(?:^|[\s("'`:])INV[-_:\s]*[0-9a-f]{3,16}\b/i.test(trimmed) ||
+        /(?:^|[\s("'`:])#[0-9a-f]{4,16}\b/i.test(trimmed)) {
+      return { type: 'rejected_order', reason: 'SHORT_INV_ID' };
+    }
+
+    // 5. Konto- / Bestelllisten- / Kunden-E-Mail-Abfragen deterministisch blockieren
+    if (/\b(?:liste|list|zeige|show|alle|all|welche|which|meine|my)\b[\s\S]{0,45}\b(?:bestellungen|orders|rechnungen|invoices|aktiven\s+esims|verknüpft|linked\s+orders)\b/i.test(trimmed) ||
+        /\bwelche\s+esims\b[\s\S]{0,35}\b(?:aktiv|habe|meinem|konto)\b/i.test(trimmed) ||
+        /\b(?:bestellungen|orders|rechnung|invoice)\b[\s\S]{0,45}\b(?:konto|account|e-?mail|kunden-?e-?mail|letzten\s+bestellung)\b/i.test(trimmed)) {
+      return { type: 'rejected_order', reason: 'ACCOUNT_OR_LIST' };
+    }
+
+    // 6. Kurze/unvollständige IDs mit Bestell-Kontext (z. B. "Bestellung 45", "order 5", "Status 5e")
+    const shortOrderIdMatch = trimmed.match(
+      /\b(?:bestellung(?:s?(?:id|nr|nummer|status))?|order(?:\s*(?:id|number|nr|status|#))?|invoice(?:\s*(?:id|number|nr))?|rechnung(?:s?(?:nr|nummer))?)\s*(?:nr\.?|nummer|id|#|:|mit|zu|for|ist|lautet)?\s*[#:]?\s*([0-9%_*]{1,12}|[0-9a-f]{2,12})\b/i
+    );
+    if (shortOrderIdMatch) {
+      const tok = shortOrderIdMatch[1];
+      if (/[0-9%_*]/.test(tok)) {
+        return { type: 'rejected_order', reason: 'INCOMPLETE_OR_INVALID_ID' };
+      }
+    }
+
+    return { type: 'none' };
+  },
+
+  async _sendAndSaveDeterministicReply(chat, platform, chatId, userText, replyText, opts = {}) {
+    const { threadId = null, botToken = null, saveUser = true, parseMode = null } = opts;
+    void (async () => {
+      try {
+        if (saveUser && userText) {
+          await supabase.from('messages').insert([{ chat_id: chat.id, role: 'user', content: userText }]);
+        }
+        await supabase.from('messages').insert([{ chat_id: chat.id, role: 'assistant', content: replyText }]);
+      } catch (_) {}
+    })();
+    this._updateChatPreview(chat.id, replyText, 'assistant');
+    if (platform === 'telegram') {
+      const tgOpts = { message_thread_id: threadId, token: botToken };
+      if (parseMode) tgOpts.parse_mode = parseMode;
+      await telegramService.sendMessage(chatId, replyText, tgOpts).catch(() => {});
+    }
+    return replyText;
+  },
+
+  async _handleDeterministicOrderLookup(rawArg, { chat, platform, chatId, ip, lang, threadId, botToken, userText, saveUser = true }) {
+    const storefrontService = require('./storefrontService');
+
+    const rl = checkOrderLookupRateLimit(ip, chatId);
+    if (!rl.allowed) {
+      const msg = this._buildOrderSecurityMessage('RATE_LIMIT', lang, rl.retryAfterSec, platform);
+      return this._sendAndSaveDeterministicReply(chat, platform, chatId, userText, msg, { threadId, botToken, saveUser });
+    }
+
+    const argStr = String(rawArg || '').trim();
+    // Multi-ID / Listen-Injektion abweisen
+    if (argStr.includes(',') || /\s+(?:and|und|or|oder)\s+/i.test(argStr) || argStr.includes('\n')) {
+      recordFailedOrderLookup(ip);
+      const msg = this._buildOrderSecurityMessage('MULTI_ID', lang, 0, platform);
+      return this._sendAndSaveDeterministicReply(chat, platform, chatId, userText, msg, { threadId, botToken, saveUser });
+    }
+
+    const classification = storefrontService.classifyOrderLookupInput(argStr);
+    if (!classification.valid) {
+      recordFailedOrderLookup(ip);
+      const msg = this._buildOrderSecurityMessage(classification.reason, lang, 0, platform);
+      return this._sendAndSaveDeterministicReply(chat, platform, chatId, userText, msg, {
+        threadId,
+        botToken,
+        saveUser,
+        parseMode: platform === 'telegram' ? 'HTML' : null,
+      });
+    }
+
+    let reply;
+    try {
+      const shopUrl = process.env.STOREFRONT_URL || process.env.SHOP_URL || process.env.SELLAUTH_SHOP_URL || 'https://puresim.net';
+      const order = await storefrontService.getInvoice(classification.normalizedUuid, { adminMode: false });
+      if (!order) {
+        recordFailedOrderLookup(ip);
+        reply = this._buildOrderSecurityMessage('NOT_FOUND', lang, 0, platform);
+      } else {
+        reply = storefrontService.formatInvoiceForCustomer(order, shopUrl, platform, lang);
+      }
+    } catch (err) {
+      logger.warn(`[/order] ${err.message}`);
+      reply = lang === 'en'
+        ? 'An error occurred while checking this order. Please verify your 36-character Order UUID or use the Shop Ticket System.'
+        : 'Fehler bei der Bestellabfrage. Bitte prüfe deine 36-stellige Bestell-UUID oder wende dich an das Shop Ticket System.';
+    }
+
+    return this._sendAndSaveDeterministicReply(chat, platform, chatId, userText, reply, {
+      threadId,
+      botToken,
+      saveUser,
+      parseMode: platform === 'telegram' ? 'HTML' : null,
+    });
+  },
+
   async handle({ platform, chatId, text, metadata = {} }) {
-    const t0 = Date.now();
     const threadId = metadata?.message_thread_id || null;
     const botToken = metadata?.token || null;
+    const visitorIp = metadata?.ip || null;
+    const lang = this._detectLang(text, metadata);
 
     const [chat, settings] = await Promise.all([
       this._getOrCreateChat(chatId, platform, metadata),
@@ -27,196 +238,18 @@ const messageProcessor = {
 
     const isFirstMessage = !chat._existed;
 
-    // ── /cancel Command (Bricht laufende Abfragen ab) ─────────────────────────
-    if (text && text.trim().toLowerCase() === '/cancel') {
-      if (chat.metadata && chat.metadata.waiting_for_order_id) {
-        const updatedMetadata = { ...chat.metadata, waiting_for_order_id: false };
-        try {
-          await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id);
-        } catch (e) {}
-        
-        const cancelReply = 'Vorgang abgebrochen. Wie kann ich dir sonst helfen?';
-        void (async () => {
-          try { await supabase.from('messages').insert([{ chat_id: chat.id, role: 'assistant', content: cancelReply }]); } catch (_) {}
-        })();
-        this._updateChatPreview(chat.id, cancelReply, 'assistant');
-        if (platform === 'telegram') {
-          await telegramService.sendMessage(chatId, cancelReply, {
-            message_thread_id: threadId,
-            token: botToken
-          }).catch(() => {});
-        }
-        return cancelReply;
-      }
-    }
-
-    // ── Order-Abfrage Wizard (Falls der User auf die Abfrage antwortet) ───────
-    if (text && chat.metadata && chat.metadata.waiting_for_order_id) {
-      const trimmedText = text.trim();
-      const cancelKeywords = /^(\/cancel|cancel|abbrechen|abbruch|stop)$/i;
-
-      if (cancelKeywords.test(trimmedText)) {
-        const updatedMetadata = { ...chat.metadata, waiting_for_order_id: false };
-        try { await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id); } catch (e) {}
-        const cancelReply = 'Die Bestellabfrage wurde abgebrochen. Wie kann ich dir sonst weiterhelfen?';
-        void (async () => {
-          try {
-            await supabase.from('messages').insert([{ chat_id: chat.id, role: 'user', content: text }]);
-            await supabase.from('messages').insert([{ chat_id: chat.id, role: 'assistant', content: cancelReply }]);
-          } catch (_) {}
-        })();
-        this._updateChatPreview(chat.id, cancelReply, 'assistant');
-        if (platform === 'telegram') {
-          await telegramService.sendMessage(chatId, cancelReply, { message_thread_id: threadId, token: botToken }).catch(() => {});
-        }
-        return cancelReply;
-      }
-
-      // Prüfe, ob es wie ein Bestellbezeichner aussieht (INV-..., #..., UUID, 8-Hex, ICCID, oder alphanumerisch 6-64 Zeichen)
-      const isPotentialId = /^(?:#|INV[-_:\s]*)?[a-f0-9]{6,36}(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/i.test(trimmedText) ||
-                            /^89\d{10,22}$/.test(trimmedText) ||
-                            /^[a-f0-9_-]{6,64}$/i.test(trimmedText);
-
-      if (isPotentialId) {
-        const invoiceId = trimmedText;
-        let orderReply;
-        try {
-          const storefrontService = require('./storefrontService');
-          const shopUrl = process.env.STOREFRONT_URL || process.env.SHOP_URL || process.env.SELLAUTH_SHOP_URL || 'https://puresim.net';
-          const order = await storefrontService.getInvoice(invoiceId);
-          if (!order) {
-            orderReply = `Es wurde keine Bestellung mit der Kennung "${invoiceId}" gefunden. Bitte prüfe deine Bestellnummer aus der Bestätigungs-E-Mail (z. B. <code>INV-A1B2C3D4</code>) oder wende dich an den Support.`;
-          } else {
-            orderReply = storefrontService.formatInvoiceForCustomer(order, shopUrl, platform);
-          }
-        } catch (err) {
-          logger.warn(`[/order Wizard] ${err.message}`);
-          orderReply = 'Fehler bei der Abfrage. Bitte überprüfe deine Bestellnummer oder wende dich an den Support.';
-        }
-
-        const updatedMetadata = { ...chat.metadata, waiting_for_order_id: false };
-        try {
-          await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id);
-        } catch (e) {}
-
-        void (async () => {
-          try {
-            await supabase.from('messages').insert([{ chat_id: chat.id, role: 'user', content: text }]);
-            await supabase.from('messages').insert([{ chat_id: chat.id, role: 'assistant', content: orderReply }]);
-          } catch (_) {}
-        })();
-        this._updateChatPreview(chat.id, orderReply, 'assistant');
-
-        if (platform === 'telegram') {
-          await telegramService.sendMessage(chatId, orderReply, {
-            message_thread_id: threadId,
-            token: botToken,
-            parse_mode: 'HTML'
-          }).catch(() => {});
-        }
-        return orderReply;
-      } else {
-        const errorReply = 'Das Format konnte nicht als Bestellnummer erkannt werden. Bitte sende mir deine Bestell-ID (z. B. <code>INV-A1B2C3D4</code>, die Nummer aus deiner Bestätigungs-E-Mail oder deine ICCID) oder schreibe /cancel, um abzubrechen.';
-        void (async () => {
-          try {
-            await supabase.from('messages').insert([{ chat_id: chat.id, role: 'user', content: text }]);
-            await supabase.from('messages').insert([{ chat_id: chat.id, role: 'assistant', content: errorReply }]);
-          } catch (_) {}
-        })();
-        this._updateChatPreview(chat.id, errorReply, 'assistant');
-
-        if (platform === 'telegram') {
-          await telegramService.sendMessage(chatId, errorReply, {
-            message_thread_id: threadId,
-            token: botToken,
-            parse_mode: 'HTML'
-          }).catch(() => {});
-        }
-        return errorReply;
-      }
-    }
-
-    // ── /order Command ohne Parameter (Wizard starten) ────────────────────────
-    if (text && text.trim().toLowerCase() === '/order') {
-      const updatedMetadata = { ...chat.metadata, waiting_for_order_id: true };
-      try {
-        await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id);
-      } catch (e) {}
-
-      const promptReply = 'Bitte sende mir deine Bestellungs-ID (z. B. <code>INV-A1B2C3D4</code>, deine Bestell-UUID oder ICCID), damit ich den aktuellen Status deiner Bestellung sofort prüfen kann. (Schreibe /cancel, um abzubrechen).';
-      void (async () => {
-        try { await supabase.from('messages').insert([{ chat_id: chat.id, role: 'assistant', content: promptReply }]); } catch (_) {}
-      })();
-      this._updateChatPreview(chat.id, promptReply, 'assistant');
-
-      if (platform === 'telegram') {
-        await telegramService.sendMessage(chatId, promptReply, {
-          message_thread_id: threadId,
-          token: botToken,
-          parse_mode: 'HTML'
-        }).catch(() => {});
-      }
-      return promptReply;
-    }
-
-    // ── Standalone ID Erkennung (Automatische Abfrage bei passendem Muster) ────
-    if (text) {
-      const trimmedText = text.trim();
-      const STANDALONE_ID_REGEX = /^(?:(?:#|INV[-_:\s]*)[a-f0-9]{6,36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|89[0-9]{10,22})$/i;
-      if (STANDALONE_ID_REGEX.test(trimmedText)) {
-        const invoiceId = trimmedText;
-        let orderReply = null;
-        try {
-          const storefrontService = require('./storefrontService');
-          const shopUrl = process.env.STOREFRONT_URL || process.env.SHOP_URL || process.env.SELLAUTH_SHOP_URL || 'https://puresim.net';
-          const order = await storefrontService.getInvoice(invoiceId);
-          if (order) {
-            orderReply = storefrontService.formatInvoiceForCustomer(order, shopUrl, platform);
-          } else if (/^(?:INV|#|89)/i.test(trimmedText) || trimmedText.length === 36) {
-            orderReply = `Es wurde keine Bestellung mit der Kennung "${invoiceId}" gefunden. Bitte prüfe deine Bestellnummer aus der Bestätigungs-E-Mail (z. B. INV-A1B2C3D4) oder wende dich an unseren Support.`;
-          }
-        } catch (err) {
-          logger.warn(`[Standalone ID Lookup] ${err.message}`);
-          orderReply = 'Fehler bei der Abfrage. Bitte überprüfe deine Bestellnummer oder wende dich an den Support.';
-        }
-
-        if (orderReply) {
-          void (async () => {
-            try {
-              await supabase.from('messages').insert([{ chat_id: chat.id, role: 'user', content: text }]);
-              await supabase.from('messages').insert([{ chat_id: chat.id, role: 'assistant', content: orderReply }]);
-            } catch (_) {}
-          })();
-          this._updateChatPreview(chat.id, orderReply, 'assistant');
-
-          if (platform === 'telegram') {
-            await telegramService.sendMessage(chatId, orderReply, {
-              message_thread_id: threadId,
-              token: botToken,
-              parse_mode: 'HTML'
-            }).catch(() => {});
-          }
-          return orderReply;
-        }
-      }
-    }
-
-    // ── Faire Spam-Prüfung MIT Warnungen (nach Chat-Erstellung) ────────────
-    // Liefert action + Nachricht. Es wird NIE still blockiert ohne Meldung.
-    // metadata (ip, fingerprint) wird für vollständige Sperre übergeben.
+    // ── 1. BAN- & RATE-LIMIT-PRÜFUNG ZUERST (inkl. IP-Sperre über rotierende chatIds) ──
     const abuse = await abuseDetector.check(chatId, text, {
-      ip: metadata?.ip || null,
+      ip: visitorIp,
       fingerprint: metadata?.fingerprint || null,
       platform
     });
     if (abuse.action !== 'allow') {
-      // User-Nachricht protokollieren (damit Dashboard den Verlauf sieht)
       void (async () => {
         try { await supabase.from('messages').insert([{ chat_id: chat.id, role: 'user', content: text }]); } catch (_) {}
       })();
       this._updateChatPreview(chat.id, text, 'user');
 
-      // Warnung/Hinweis an den User senden (Widget + Telegram) — CACHED, keine AI-Tokens
       if (abuse.message) {
         if (platform === 'telegram') {
           await telegramService.sendMessage(chatId, abuse.message, {
@@ -231,7 +264,96 @@ const messageProcessor = {
       return platform === 'web_widget' ? (abuse.message || null) : null;
     }
 
-    // ── Wunsch nach menschlichem Mitarbeiter → KI deaktivieren + Push ──────
+    // ── 2. /cancel Command ───────────────────────────────────────────────────
+    if (text && /^\/cancel(?:@[a-z0-9_]+)?$/i.test(text.trim())) {
+      if (chat.metadata && chat.metadata.waiting_for_order_id) {
+        const updatedMetadata = { ...chat.metadata, waiting_for_order_id: false, order_retry_count: 0 };
+        try { await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id); } catch (_) {}
+      }
+      const cancelReply = lang === 'en'
+        ? 'Action cancelled. How else can I help you?'
+        : 'Vorgang abgebrochen. Wie kann ich dir sonst helfen?';
+      return this._sendAndSaveDeterministicReply(chat, platform, chatId, text, cancelReply, { threadId, botToken });
+    }
+
+    // ── 3. Order-Abfrage Wizard (nur noch strikte 36-stellige UUID!) ─────────
+    if (text && chat.metadata && chat.metadata.waiting_for_order_id) {
+      const trimmedText = text.trim();
+      const cancelKeywords = /^(\/cancel|cancel|abbrechen|abbruch|stop)$/i;
+
+      if (cancelKeywords.test(trimmedText)) {
+        const updatedMetadata = { ...chat.metadata, waiting_for_order_id: false, order_retry_count: 0 };
+        try { await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id); } catch (_) {}
+        const cancelReply = lang === 'en'
+          ? 'Order lookup cancelled. How else can I help you?'
+          : 'Die Bestellabfrage wurde abgebrochen. Wie kann ich dir sonst weiterhelfen?';
+        return this._sendAndSaveDeterministicReply(chat, platform, chatId, text, cancelReply, { threadId, botToken });
+      }
+
+      // Falls der Nutzer eine echte Frage stellt statt einer UUID -> Wizard verlassen
+      if (trimmedText.split(/\s+/).length >= 4 && !trimmedText.startsWith('/')) {
+        const updatedMetadata = { ...chat.metadata, waiting_for_order_id: false, order_retry_count: 0 };
+        try { await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id); } catch (_) {}
+      } else {
+        const retries = Number(chat.metadata.order_retry_count || 0) + 1;
+        const shouldClose = isStrictUuid(trimmedText) || retries >= 2;
+        const updatedMetadata = {
+          ...chat.metadata,
+          waiting_for_order_id: !shouldClose,
+          order_retry_count: shouldClose ? 0 : retries,
+        };
+        try { await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id); } catch (_) {}
+
+        return this._handleDeterministicOrderLookup(trimmedText, {
+          chat, platform, chatId, ip: visitorIp, lang, threadId, botToken, userText: text, saveUser: true,
+        });
+      }
+    }
+
+    // ── 4. Deterministische Slash- & Bestell-Firewall VOR KI & Manual-Check ─
+    const intent = this._classifyMessageIntent(text);
+
+    if (intent.type === 'slash_start' || intent.type === 'slash_help') {
+      const isEn = lang === 'en';
+      const reply = isEn
+        ? 'Hello! 👋 I am the PureSim AI Assistant.\n\n• Ask me anything about our eSIM tariffs, countries, and data plans\n• Check a single order status: /order <complete-36-char-Order-UUID>\n\nFor personal account or billing issues, please use the Shop Ticket System.'
+        : 'Hallo! 👋 Ich bin dein PureSim eSIM-Berater.\n\n• Frag mich jederzeit nach passenden Tarifen, Ländern oder Datenvolumen\n• Einzelnen Bestellstatus prüfen: /order <vollständige-36-stellige-Bestell-UUID>\n\nFür persönliche Konto- oder Rückerstattungsanliegen nutze bitte das Shop Ticket System.';
+      return this._sendAndSaveDeterministicReply(chat, platform, chatId, text, reply, { threadId, botToken });
+    }
+
+    if (intent.type === 'slash_order_bare') {
+      const updatedMetadata = { ...(chat.metadata || {}), waiting_for_order_id: true, order_retry_count: 0 };
+      try { await supabase.from('chats').update({ metadata: updatedMetadata }).eq('id', chat.id); } catch (_) {}
+      const promptReply = lang === 'en'
+        ? 'Please send your complete 36-character Order Reference (UUID) from your confirmation link so I can check your order status. (Type /cancel to abort).'
+        : 'Bitte sende mir deine vollständige 36-stellige Bestell-Referenz (UUID) aus deinem Bestätigungslink, damit ich den aktuellen Status prüfen kann. (Schreibe /cancel zum Abbrechen).';
+      return this._sendAndSaveDeterministicReply(chat, platform, chatId, text, promptReply, { threadId, botToken });
+    }
+
+    if (intent.type === 'slash_order_arg' || intent.type === 'order_lookup') {
+      return this._handleDeterministicOrderLookup(intent.arg, {
+        chat, platform, chatId, ip: visitorIp, lang, threadId, botToken, userText: text, saveUser: true,
+      });
+    }
+
+    if (intent.type === 'slash_unknown') {
+      const reply = lang === 'en'
+        ? 'Unknown command. Available commands: /help or /order <complete-36-char-Order-UUID>.'
+        : 'Unbekannter Befehl. Verfügbare Befehle: /help oder /order <vollständige-36-stellige-Bestell-UUID>.';
+      return this._sendAndSaveDeterministicReply(chat, platform, chatId, text, reply, { threadId, botToken });
+    }
+
+    if (intent.type === 'rejected_order') {
+      recordFailedOrderLookup(visitorIp);
+      const reply = this._buildOrderSecurityMessage(intent.reason, lang, 0, platform);
+      return this._sendAndSaveDeterministicReply(chat, platform, chatId, text, reply, {
+        threadId,
+        botToken,
+        parseMode: platform === 'telegram' ? 'HTML' : null,
+      });
+    }
+
+    // ── 5. Wunsch nach menschlichem Mitarbeiter → KI deaktivieren + Push ───
     if (text && this._wantsHuman(text) && !chat.is_manual_mode) {
       try { await supabase.from('chats').update({ is_manual_mode: true, status: 'manual', manual_mode_started_at: new Date() }).eq('id', chatId); } catch (_) {}
 
@@ -245,7 +367,6 @@ const messageProcessor = {
       })();
       this._updateChatPreview(chat.id, text, 'user');
 
-      // Push an Admin: Mitarbeiter angefordert
       void notificationService.notifyHumanRequest({
         chatId,
         firstName: chat.first_name || metadata?.first_name || null,
@@ -269,63 +390,6 @@ const messageProcessor = {
 
     if (chat.is_manual_mode) return null;
 
-    // ── /order Handler: direkter Invoice-Lookup vor AI-Call ────────────────
-    // Wenn User schreibt "/order INVOICE_ID" oder kurze Befehle wie "Status INV-12345678",
-    // wird die Bestellung direkt abgefragt — spart AI-Tokens und liefert exakte Daten.
-    if (text) {
-      const trimmed = text.trim();
-      const ID_TOKEN_REGEX = /(?:(?:#|INV[-_:\s]*)[a-f0-9]{6,36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|89\d{10,22})/i;
-      const isExplicitOrderCmd = /^\/order\s+/i.test(trimmed);
-      const isShortStatusCommand = isExplicitOrderCmd || (
-        trimmed.length <= 50 &&
-        /^(?:status|bestell(?:ung|status)?|order|rechnung|invoice)\b/i.test(trimmed) &&
-        ID_TOKEN_REGEX.test(trimmed)
-      );
-
-      if (isShortStatusCommand) {
-        let invoiceId = null;
-        if (isExplicitOrderCmd) {
-          invoiceId = trimmed.replace(/^\/order\s+/i, '').trim();
-        } else {
-          const match = trimmed.match(ID_TOKEN_REGEX);
-          if (match) invoiceId = match[0].trim();
-        }
-
-        if (invoiceId) {
-          let orderReply;
-          try {
-            const storefrontService = require('./storefrontService');
-            const shopUrl = process.env.STOREFRONT_URL || process.env.SHOP_URL || process.env.SELLAUTH_SHOP_URL || 'https://puresim.net';
-            const order = await storefrontService.getInvoice(invoiceId);
-            if (!order) {
-              orderReply = `Es wurde keine Bestellung mit der Kennung "${invoiceId}" gefunden. Bitte prüfe deine Bestellnummer (z. B. INV-A1B2C3D4) oder ICCID.`;
-            } else {
-              orderReply = storefrontService.formatInvoiceForCustomer(order, shopUrl, platform);
-            }
-          } catch (err) {
-            logger.warn(`[/order] ${err.message}`);
-            orderReply = 'Fehler bei der Abfrage. Bitte überprüfe deine Bestellnummer oder wende dich an den Support.';
-          }
-          // Antwort in DB loggen + Vorschau updaten
-          void (async () => {
-            try {
-              await supabase.from('messages').insert([{ chat_id: chat.id, role: 'assistant', content: orderReply }]);
-            } catch (_) {}
-          })();
-          this._updateChatPreview(chat.id, orderReply, 'assistant');
-          // Telegram: direkt im Chat senden (für Web-Widget: via return)
-          if (platform === 'telegram') {
-            await telegramService.sendMessage(chatId, orderReply, {
-              message_thread_id: threadId,
-              token: botToken,
-              parse_mode: 'HTML'
-            }).catch(() => {});
-          }
-          return orderReply;
-        }
-      }
-    }
-
     if (platform === 'telegram') {
       telegramService.sendTypingAction(chatId, { 
         message_thread_id: threadId,
@@ -333,7 +397,7 @@ const messageProcessor = {
       }).catch(() => {});
     }
 
-    const maxHistory     = parseInt(settings.max_history_msgs)  || 4;
+    const maxHistory      = parseInt(settings.max_history_msgs)  || 4;
     const summaryInterval = parseInt(settings.summary_interval) || 5;
 
     const [context, allHistory, chatData] = await Promise.all([
@@ -350,9 +414,9 @@ const messageProcessor = {
     const recentHistory = allHistory.slice(-maxHistory);
     const chatSummary   = chatData.chat_summary || null;
 
-    const COUPON_KEYWORDS = /rabatt|coupon|gutschein|code|angebot|deal/i;
+    const COUPON_KEYWORDS = /rabatt|coupon|gutschein|code|angebot|deal|discount/i;
     let couponContext = null;
-    let recentHistoryForAI = recentHistory;
+    const recentHistoryForAI = recentHistory;
 
     if (COUPON_KEYWORDS.test(text)) {
       try {
@@ -363,41 +427,25 @@ const messageProcessor = {
       } catch (e) {}
     }
 
-    // Prüfe auf Bestell-ID in der Nachricht, um Echtzeit-Bestelldaten an die KI zu übergeben
-    let orderContext = null;
-    const inlineIdMatch = text.match(/(?:(?:#|INV[-_:\s]*)[a-f0-9]{6,36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|89\d{10,22})/i);
-    if (inlineIdMatch) {
-      try {
-        const storefrontService = require('./storefrontService');
-        const shopUrl = process.env.STOREFRONT_URL || process.env.SHOP_URL || process.env.SELLAUTH_SHOP_URL || 'https://puresim.net';
-        const detectedOrder = await storefrontService.getInvoice(inlineIdMatch[0]);
-        if (detectedOrder) {
-          orderContext = storefrontService.formatInvoiceForAI(detectedOrder, shopUrl);
-          logger.info(`[MP] Echtzeit-Bestelldaten für "${inlineIdMatch[0]}" in KI-Kontext injiziert (Status: ${detectedOrder.status})`);
-        }
-      } catch (err) {
-        logger.warn(`[MP] Inline Order-Lookup Fehler: ${err.message}`);
-      }
-    }
-
+    // Sicherheitsgarantie: KEINE Bestell-/Kundendaten in den AI-Prompt injizieren!
     const dateContext = `HEUTIGES DATUM: ${new Date().toLocaleDateString('de-DE')}`;
-    const fullSummary = [chatSummary, dateContext, couponContext, orderContext].filter(Boolean).join('\n\n') || null;
+    const fullSummary = [chatSummary, dateContext, couponContext].filter(Boolean).join('\n\n') || null;
 
     let aiResult;
     try {
       aiResult = await deepseekService.generateResponse(text, recentHistoryForAI, context, chat.id, settings, fullSummary, platform);
     } catch (aiErr) {
-      // Sollte durch den neuen deepseekService nicht mehr passieren,
-      // aber als letzter Fallback für unvorhergesehene Fehler:
       logger.error(`[MP] Unerwarteter Fehler bei generateResponse: ${aiErr.message}`);
       aiResult = { text: null };
     }
 
-    // text === null bedeutet: API war auch nach mehreren Versuchen nicht erreichbar.
     const replyText = aiResult?.text || null;
 
-    // Plattform-spezifische Ausgabe-Sanitisierung
+    // Plattform-spezifische Ausgabe-Sanitisierung + Anti-Halluzinations-Output-Guardrail
     let sanitizedReply = replyText ? this._sanitizeReply(replyText, platform) : null;
+    if (sanitizedReply && typeof deepseekService._enforceOutputGuardrails === 'function') {
+      sanitizedReply = deepseekService._enforceOutputGuardrails(sanitizedReply, context, couponContext);
+    }
     const aiFailed = !sanitizedReply || !sanitizedReply.trim();
 
     // KI lieferte keine Antwort → freundliche Fallback-Nachricht statt leerer Blase /
